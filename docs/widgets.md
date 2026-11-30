@@ -70,11 +70,17 @@ web, and so could pass on what it shows to whoever runs those servers.
 
 ## The Timer
 
-A clean, big countdown (or count-up) for Starting Soon screens, breaks or
-a subathon. Pick the time in its **Hours**, **Minutes** and **Seconds**,
-and if you like a **Label** above it ("Subathon"), a **Colour** as a hex
-code (`#ffca28`), a **Font**, and a text to show **When it ends**
-("Starting now!").
+A clean, big countdown (or count-up) for Starting Soon screens, breaks,
+subathons, or counting down to a specific date and time (like New Year's).
+Pick **Mode** (`down`, `up`, or `until`), set either **Hours** / **Minutes** /
+**Seconds** or **Count down to** (a local date & time), and optionally add a
+**Label** above it ("Subathon"), a **Colour** as a hex code (`#ffca28`), a
+**Font**, and text to show **When it ends** ("Starting now!", "Happy New Year!").
+
+In `until` mode, the timer works out the remaining time directly against your
+computer's clock, shows days once 24 hours or more remain (`31d 02:16:00`), and
+pulses to **When it ends** at zero. `!timer desc` still updates the label from
+chat; pause, reset, add/remove and donations don't apply to a fixed timestamp.
 
 **It doesn't drift.** It remembers when it started, not how many seconds
 it has counted, and works out the time from your computer's clock every
@@ -172,6 +178,8 @@ a `default`:
 | `bool`   | `bots=1` or `bots=0` | |
 | `text`   | `label=chat%20lines` (any text, URL-encoded) | |
 | `choice` | `corner=top-right` | `options`: the choices, `default` among them |
+| `font`   | `font=system%3AGeorgia` or `font=file%3AHero.woff2` | `default` (usually `""`); imported files are served at `../fonts/<file>` |
+| `datetime` | `target=2027-01-01T00%3A00` | `default` (usually `""`); local wall-clock ISO date & time (`YYYY-MM-DDTHH:MM`) |
 
 A number's `step` is how far the app's − and + buttons move it, onto the
 steps counted from `min` (with `"min": 12, "step": 2`: 12, 14, 16 …); 1 if

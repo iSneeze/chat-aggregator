@@ -89,12 +89,16 @@
 <script type="application/json" id="widget">
 {
   "title": "Timer",
-  "description": "A countdown or count-up timer that keeps exact time, also through reloads. You (or your moderators) control it from chat: !timer pause, start, reset, add 5m, remove 5m, desc (a new label). Donations and subs can make a countdown longer, as for a subathon.",
+  "description": "A countdown, count-up, or count-down-to-date timer that keeps exact time, also through reloads. You (or your moderators) control it from chat: !timer pause, start, reset, add 5m, remove 5m, desc (a new label). Donations and subs can make a countdown longer, as for a subathon.",
   "settings": [
     {
-      "name": "mode", "label": "Direction", "type": "choice", "default": "down",
-      "options": ["down", "up"],
-      "help": "down: counts down from the time below to 0. up: counts up from it (usually 0:00:00), without end."
+      "name": "mode", "label": "Mode", "type": "choice", "default": "down",
+      "options": ["down", "up", "until"],
+      "help": "down: counts down from the time below to 0. up: counts up from it (usually 0:00:00), without end. until: counts down to the picked date and time."
+    },
+    {
+      "name": "target", "label": "Count down to", "type": "datetime", "default": "",
+      "help": "Used when Mode is \"until\": target date and time in your local timezone (e.g. New Year's)."
     },
     {
       "name": "hours", "label": "Hours", "type": "number", "default": 0,
@@ -129,8 +133,8 @@
       "help": "A hex code: #ffffff (white), #ffca28 (gold), #9147ff … The # may be left out."
     },
     {
-      "name": "font", "label": "Font", "type": "text", "default": "",
-      "help": "The name of a font installed on this computer. Empty: a bold sans-serif."
+      "name": "font", "label": "Font", "type": "font", "default": "",
+      "help": "Pick an installed or imported font. Empty: a bold sans-serif."
     },
     {
       "name": "commands", "label": "Chat commands", "type": "choice", "default": "broadcaster",
@@ -223,6 +227,14 @@
     top: -0.06em;
     margin: 0 0.03em;
     opacity: 0.7;
+  }
+  /* The "d" unit in multi-day `until` countdowns ("31d 02:16:00"). */
+  .unit {
+    font-size: 0.65em;
+    font-weight: 600;
+    margin-left: 0.04em;
+    margin-right: 0.25em;
+    opacity: 0.8;
   }
   .paused #time {
     opacity: 0.55;
@@ -323,11 +335,29 @@ function hexColor(text) {
   return m ? `#${m[1]}` : null;
 }
 
+/** Parses a local wall-clock ISO timestamp (`YYYY-MM-DDTHH:MM`, optionally
+ *  with `:SS`) into a `Date.now()` epoch ms, or null if empty/invalid. */
+function parseTarget(raw) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(raw.trim());
+  if (!m) return null;
+  const year = +m[1], month = +m[2], day = +m[3];
+  const hour = +m[4], minute = +m[5], second = +(m[6] ?? 0);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const d = new Date(year, month - 1, day, hour, minute, second, 0);
+  // Reject overflowed calendar dates like Feb 30 (JS Date rolls them forward).
+  if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) return null;
+  return d.getTime();
+}
+
 const DEMO = params.get("demo") === "1";
 const CONFIG = {
   wsUrl: params.get("ws") || defaultWsUrl(),
   demo: DEMO,
   down: SETTINGS.mode === "down",
+  until: SETTINGS.mode === "until",
+  targetMs: parseTarget(SETTINGS.target),
   // Whole seconds; typed values may be fractions (1.5 hours).
   duration: Math.round(SETTINGS.hours * 3600 + SETTINGS.minutes * 60 + SETTINGS.seconds),
   keep: SETTINGS.keep && !DEMO,
@@ -349,16 +379,41 @@ if (bg && CSS.supports("color", bg)) document.body.style.background = bg;
 const root = document.documentElement;
 root.style.setProperty("--size", `${CONFIG.size}px`);
 root.style.setProperty("--color", CONFIG.color);
-// One quoted name: whatever was typed stays a font name (a CSS value set
-// through the style object can't become anything else).
-if (CONFIG.font) root.style.setProperty("--font", `"${CONFIG.font.replace(/["\\]/g, "\\$&")}"`);
+// `system:<family>` (or a bare family name from older URLs), or `file:<name>`
+// loaded from the server's `/fonts/` endpoint via the FontFace API.
+function applyFont(raw) {
+  if (!raw) return;
+  // One quoted name: whatever was picked stays a font name (a CSS value set
+  // through the style object can't become anything else).
+  const setFamily = (name) => {
+    root.style.setProperty("--font", `"${name.replace(/["\\]/g, "\\$&")}"`);
+  };
+  if (raw.startsWith("file:")) {
+    const file = raw.slice(5).trim();
+    if (!file || typeof FontFace === "undefined") return;
+    const family = `chat-font-${file}`;
+    const served = location.protocol === "http:" && location.pathname.startsWith("/widgets/");
+    const base = served ? "../fonts/" : "http://127.0.0.1:7878/fonts/";
+    const face = new FontFace(family, `url("${base}${encodeURIComponent(file)}")`);
+    face.load().then((loaded) => {
+      document.fonts.add(loaded);
+      setFamily(family);
+    }).catch(() => {});
+    return;
+  }
+  const family = raw.startsWith("system:") ? raw.slice(7).trim() : raw;
+  if (family) setFamily(family);
+}
+applyFont(CONFIG.font);
 
 // --------------------------------------------------------------- the timer
 
-// What makes this timer this one: a new time, direction or command word
+// What makes this timer this one: a new time/target, mode or command word
 // starts a new timer, the rest can change while it runs. Widgets share the
 // app's address, so the storage too: hence the prefix.
-const KEY = `timer:${SETTINGS.mode}:${CONFIG.duration}:${CONFIG.command}`;
+const KEY = CONFIG.until
+  ? `timer:until:${SETTINGS.target}:${CONFIG.command}`
+  : `timer:${SETTINGS.mode}:${CONFIG.duration}:${CONFIG.command}`;
 // Entries of `added` kept one by one (the rest folded into `extra`): enough
 // to tell any message apart that two copies of the widget get at once,
 // while the storage stays small through a subathon of thousands.
@@ -406,14 +461,15 @@ function ranMs(s, now) {
 }
 
 /** What it shows, in ms: counting down the time left (0 or less: ended),
- *  counting up the time so far. */
+ *  counting up the time so far, or counting down to `CONFIG.targetMs`. */
 function valueMs(s, now) {
+  if (CONFIG.until) return CONFIG.targetMs === null ? 0 : CONFIG.targetMs - now;
   const set = CONFIG.duration * 1000 + addedMs(s);
   return CONFIG.down ? set - ranMs(s, now) : set + ranMs(s, now);
 }
 
 function isOver(s, now) {
-  return CONFIG.down && valueMs(s, now) <= 0;
+  return (CONFIG.down || CONFIG.until) && valueMs(s, now) <= 0;
 }
 
 function load() {
@@ -456,6 +512,7 @@ function change(update) {
 }
 
 function pause() {
+  if (CONFIG.until) return;
   change((s, now) => {
     if (s.pausedAt === null && !isOver(s, now)) s.pausedAt = now;
     return s;
@@ -463,6 +520,7 @@ function pause() {
 }
 
 function resume() {
+  if (CONFIG.until) return;
   change((s, now) => {
     if (s.pausedAt !== null) {
       s.paused += now - s.pausedAt;
@@ -475,6 +533,7 @@ function resume() {
 /** Back to the time it was set to, running or paused as it was. The label
  *  stays: reset is about the time. */
 function reset() {
+  if (CONFIG.until) return;
   change((s, now) => fresh(now, s.pausedAt !== null, s.desc));
 }
 
@@ -497,6 +556,7 @@ function setDesc(text) {
 /** Adds `ms` (negative: removes them) for the chat message `key`, once.
  *  `revive`: an ended countdown runs again (commands; donations don't). */
 function addTime(key, ms, revive) {
+  if (CONFIG.until) return;
   ms = Math.round(ms); // a typed 0.3 s is 300.00000000000006 ms
   let applied = 0;
   change((s, now) => {
@@ -535,13 +595,21 @@ timerEl.classList.toggle("has-end", CONFIG.endText !== "");
 
 const two = (n) => String(n).padStart(2, "0");
 
-/** "1:05:09" or "05:09": hours only when there are some. */
-function clock(totalSeconds) {
+/** "31d 02:16:00" (in `until` mode when ≥ 1 day remains), "1:05:09" or
+ *  "05:09": hours only when there are some. */
+function clock(totalSeconds, showDays) {
   const t = Math.max(0, totalSeconds);
+  if (showDays && t >= 86400) {
+    const d = Math.floor(t / 86400);
+    const h = Math.floor((t % 86400) / 3600);
+    const m = Math.floor((t % 3600) / 60);
+    const s = t % 60;
+    return { days: String(d), time: `${two(h)}:${two(m)}:${two(s)}` };
+  }
   const h = Math.floor(t / 3600);
   const m = Math.floor(t / 60) % 60;
   const s = t % 60;
-  return h > 0 ? `${h}:${two(m)}:${two(s)}` : `${two(m)}:${two(s)}`;
+  return { days: null, time: h > 0 ? `${h}:${two(m)}:${two(s)}` : `${two(m)}:${two(s)}` };
 }
 
 let shown = "";
@@ -553,13 +621,25 @@ function draw() {
   const now = Date.now();
   const value = valueMs(state, now);
   const over = isOver(state, now);
+  const countingDown = CONFIG.down || CONFIG.until;
   // Counting down rounds up, so 00:00 shows exactly when it ends, not a
   // second early; counting up rounds down, like a clock.
-  const text = clock(CONFIG.down ? Math.ceil(value / 1000) : Math.floor(value / 1000));
-  if (text !== shown) {
-    shown = text;
+  const formatted = clock(
+    countingDown ? Math.ceil(value / 1000) : Math.floor(value / 1000),
+    CONFIG.until,
+  );
+  const keyText = formatted.days !== null ? `${formatted.days}d ${formatted.time}` : formatted.time;
+  if (keyText !== shown) {
+    shown = keyText;
     const parts = [];
-    text.split(":").forEach((digits, i) => {
+    if (formatted.days !== null) {
+      parts.push(formatted.days);
+      const unit = document.createElement("span");
+      unit.className = "unit";
+      unit.textContent = "d";
+      parts.push(unit);
+    }
+    formatted.time.split(":").forEach((digits, i) => {
       if (i > 0) {
         const sep = document.createElement("span");
         sep.className = "sep";
@@ -574,7 +654,7 @@ function draw() {
   // The label from chat, unless the app's label has changed since.
   const label = state.desc && state.desc.over === CONFIG.label ? state.desc.text : CONFIG.label;
   if (labelEl.textContent !== label) labelEl.textContent = label;
-  timerEl.classList.toggle("paused", state.pausedAt !== null && !over);
+  timerEl.classList.toggle("paused", !CONFIG.until && state.pausedAt !== null && !over);
   timerEl.classList.toggle("over", over);
   // Ending while on screen (not already ended when the page loaded).
   if (over && wasOver === false) {
@@ -590,9 +670,10 @@ function draw() {
   // still right, since it works the value out afresh; the 5 ms make sure
   // it lands after the change, not just before it.
   let wait = 1000;
-  if (state.pausedAt === null && !over) {
+  const running = CONFIG.until ? !over : state.pausedAt === null && !over;
+  if (running) {
     const into = ((value % 1000) + 1000) % 1000; // ms into this second
-    wait = CONFIG.down ? into || 1000 : 1000 - into;
+    wait = countingDown ? into || 1000 : 1000 - into;
   }
   tick = setTimeout(draw, wait + 5);
 }

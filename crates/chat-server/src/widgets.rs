@@ -136,6 +136,20 @@ pub enum Kind {
         default: String,
         options: Vec<String>,
     },
+    /// A font: empty for the widget's default stack, `"system:<family>"` for an
+    /// installed OS font, or `"file:<name>"` for an imported font in `fonts/`.
+    /// Legacy bare font family names (e.g. `"Georgia"`) are also accepted.
+    Font {
+        #[serde(default)]
+        default: String,
+    },
+    /// A local wall-clock date and time (`YYYY-MM-DDTHH:MM`, optionally with
+    /// `:SS`), or empty for none.
+    #[serde(rename = "datetime")]
+    DateTime {
+        #[serde(default)]
+        default: String,
+    },
 }
 
 /// A value picked for a setting, the way `config.toml` keeps it
@@ -343,7 +357,10 @@ impl Setting {
         match &self.kind {
             Kind::Number { default, .. } => Value::Number(*default),
             Kind::Bool { default } => Value::Bool(*default),
-            Kind::Text { default } | Kind::Choice { default, .. } => Value::Text(default.clone()),
+            Kind::Text { default }
+            | Kind::Choice { default, .. }
+            | Kind::Font { default }
+            | Kind::DateTime { default } => Value::Text(default.clone()),
         }
     }
 
@@ -355,7 +372,62 @@ impl Setting {
             (Kind::Number { min, max, .. }, Value::Number(number)) => (min..=max).contains(&number),
             (Kind::Bool { .. }, Value::Bool(_)) | (Kind::Text { .. }, Value::Text(_)) => true,
             (Kind::Choice { options, .. }, Value::Text(text)) => options.contains(text),
+            (Kind::Font { .. }, Value::Text(text)) => is_valid_font_value(text),
+            (Kind::DateTime { .. }, Value::Text(text)) => is_valid_datetime_value(text),
             _ => false,
+        }
+    }
+}
+
+/// Whether `raw` is a valid value for a [`Kind::DateTime`] setting: empty
+/// (no timestamp picked) or a local wall-clock ISO string `YYYY-MM-DDTHH:MM`
+/// (optionally with `:SS`).
+fn is_valid_datetime_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let shape_ok = match bytes.len() {
+        16 => {
+            bytes[4] == b'-'
+                && bytes[7] == b'-'
+                && bytes[10] == b'T'
+                && bytes[13] == b':'
+                && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
+                    .into_iter()
+                    .all(|i| bytes[i].is_ascii_digit())
+        }
+        19 => {
+            bytes[4] == b'-'
+                && bytes[7] == b'-'
+                && bytes[10] == b'T'
+                && bytes[13] == b':'
+                && bytes[16] == b':'
+                && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+                    .into_iter()
+                    .all(|i| bytes[i].is_ascii_digit())
+        }
+        _ => false,
+    };
+    shape_ok && trimmed.parse::<jiff::civil::DateTime>().is_ok()
+}
+
+/// Whether `raw` is a valid value for a [`Kind::Font`] setting: empty (use the
+/// widget's built-in font stack), `"system:<family>"`, `"file:<filename>"`, or
+/// a legacy bare system font name saved before `"type": "font"` existed.
+fn is_valid_font_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match chat_render::fonts::parse_selection(trimmed) {
+        chat_render::fonts::FontSelection::System(family)
+        | chat_render::fonts::FontSelection::Preset(family) => {
+            chat_render::fonts::is_valid_system_font(family)
+        }
+        chat_render::fonts::FontSelection::File(file) => {
+            chat_render::fonts::is_valid_filename(file)
         }
     }
 }
@@ -406,6 +478,20 @@ impl Manifest {
                     if !options.contains(default) {
                         return Err(format!(
                             "setting {name:?}: the default {default:?} isn't one of its options"
+                        ));
+                    }
+                }
+                Kind::Font { default } => {
+                    if !is_valid_font_value(default) {
+                        return Err(format!(
+                            "setting {name:?}: the default {default:?} isn't a valid font"
+                        ));
+                    }
+                }
+                Kind::DateTime { default } => {
+                    if !is_valid_datetime_value(default) {
+                        return Err(format!(
+                            "setting {name:?}: the default {default:?} isn't a valid date and time"
                         ));
                     }
                 }
@@ -1270,5 +1356,86 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn font_settings_validate_system_file_and_legacy_values() {
+        let block = r#"{
+            "title": "Font Widget",
+            "settings": [
+                { "name": "font", "label": "Font", "type": "font", "default": "" }
+            ]
+        }"#;
+        let widget = Widget::from_page("font-widget", page(block, "")).unwrap();
+        let setting = &widget.manifest.settings[0];
+
+        assert!(setting.accepts(&Value::Text(String::new())));
+        assert!(setting.accepts(&Value::Text("system:Fira Sans".into())));
+        assert!(setting.accepts(&Value::Text("file:Comic Hero.woff2".into())));
+        // Legacy bare font family names from older configs stay valid.
+        assert!(setting.accepts(&Value::Text("Georgia".into())));
+
+        assert!(!setting.accepts(&Value::Text("system:".into())));
+        assert!(!setting.accepts(&Value::Text("system:Bad;font".into())));
+        assert!(!setting.accepts(&Value::Text("file:../secret.ttf".into())));
+        assert!(!setting.accepts(&Value::Text("file:notes.txt".into())));
+        assert!(!setting.accepts(&Value::Number(12.0)));
+
+        let values = Values::from([("font".into(), Value::Text("file:Comic Hero.woff2".into()))]);
+        assert_eq!(
+            widget.url("http://127.0.0.1:7878/", &values),
+            "http://127.0.0.1:7878/widgets/font-widget?font=file%3AComic%20Hero.woff2"
+        );
+
+        let bad_default = r#"{
+            "title": "Bad Font",
+            "settings": [
+                { "name": "font", "label": "Font", "type": "font", "default": "file:../escape.ttf" }
+            ]
+        }"#;
+        assert!(matches!(
+            Widget::from_page("bad-font", page(bad_default, "")),
+            Err(WidgetError::Format(_))
+        ));
+    }
+
+    #[test]
+    fn datetime_settings_validate_iso_wall_clock_timestamps() {
+        let block = r#"{
+            "title": "Countdown",
+            "settings": [
+                { "name": "target", "label": "Count down to", "type": "datetime", "default": "" }
+            ]
+        }"#;
+        let widget = Widget::from_page("countdown", page(block, "")).unwrap();
+        let setting = &widget.manifest.settings[0];
+
+        assert!(setting.accepts(&Value::Text(String::new())));
+        assert!(setting.accepts(&Value::Text("2027-01-01T00:00".into())));
+        assert!(setting.accepts(&Value::Text("2028-02-29T23:59:59".into())));
+
+        assert!(!setting.accepts(&Value::Text("2027-02-29T00:00".into())));
+        assert!(!setting.accepts(&Value::Text("2027-13-01T00:00".into())));
+        assert!(!setting.accepts(&Value::Text("2027-01-01 00:00".into())));
+        assert!(!setting.accepts(&Value::Text("2027-01-01T00:00Z".into())));
+        assert!(!setting.accepts(&Value::Text("not-a-date".into())));
+        assert!(!setting.accepts(&Value::Number(123.0)));
+
+        let values = Values::from([("target".into(), Value::Text("2027-01-01T00:00".into()))]);
+        assert_eq!(
+            widget.url("http://127.0.0.1:7878/", &values),
+            "http://127.0.0.1:7878/widgets/countdown?target=2027-01-01T00%3A00"
+        );
+
+        let bad_default = r#"{
+            "title": "Bad Date",
+            "settings": [
+                { "name": "target", "label": "Target", "type": "datetime", "default": "2027-02-30T12:00" }
+            ]
+        }"#;
+        assert!(matches!(
+            Widget::from_page("bad-date", page(bad_default, "")),
+            Err(WidgetError::Format(_))
+        ));
     }
 }

@@ -91,8 +91,8 @@
       "help": "off: no names, as in real danmaku. paid: only on paid messages and member events. all: on every comment."
     },
     {
-      "name": "font", "label": "Font", "type": "text", "default": "",
-      "help": "The name of a font installed on this computer. Empty: a bold sans-serif."
+      "name": "font", "label": "Font", "type": "font", "default": "",
+      "help": "Pick an installed or imported font. Empty: a bold sans-serif."
     }
   ]
 }
@@ -283,9 +283,32 @@ const MEMBER_COLOR = "#2ba640";
 const root = document.documentElement;
 root.style.setProperty("--size", `${CONFIG.size}px`);
 root.style.setProperty("--opacity", String(CONFIG.opacity));
-// One quoted name: whatever was typed stays a font name (a CSS value set
-// through the style object can't become anything else).
-if (CONFIG.font) root.style.setProperty("--font", `"${CONFIG.font.replace(/["\\]/g, "\\$&")}"`);
+// `system:<family>` (or a bare family name from older URLs), or `file:<name>`
+// loaded from the server's `/fonts/` endpoint via the FontFace API.
+function applyFont(raw) {
+  if (!raw) return;
+  // One quoted name: whatever was picked stays a font name (a CSS value set
+  // through the style object can't become anything else).
+  const setFamily = (name) => {
+    root.style.setProperty("--font", `"${name.replace(/["\\]/g, "\\$&")}"`);
+  };
+  if (raw.startsWith("file:")) {
+    const file = raw.slice(5).trim();
+    if (!file || typeof FontFace === "undefined") return;
+    const family = `chat-font-${file}`;
+    const served = location.protocol === "http:" && location.pathname.startsWith("/widgets/");
+    const base = served ? "../fonts/" : "http://127.0.0.1:7878/fonts/";
+    const face = new FontFace(family, `url("${base}${encodeURIComponent(file)}")`);
+    face.load().then((loaded) => {
+      document.fonts.add(loaded);
+      setFamily(family);
+    }).catch(() => {});
+    return;
+  }
+  const family = raw.startsWith("system:") ? raw.slice(7).trim() : raw;
+  if (family) setFamily(family);
+}
+applyFont(CONFIG.font);
 
 const stage = document.getElementById("stage");
 

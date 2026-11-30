@@ -14,6 +14,9 @@ path = "src/main.rs"
 chat-core = { path = "../chat-core" }
 chat-engine = { path = "../chat-engine" }
 chat-render = { path = "../chat-render" }
+# Same jiff major version gpui-component's DatePicker exposes (`civil::DateTime`);
+# the workspace stays on jiff 0.2 until schemars supports jiff 1.
+jiff1 = { package = "jiff", version = "1.0", default-features = false, features = ["std"] }
 jiff.workspace = true
 anyhow.workspace = true
 gpui-kit.workspace = true

@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use chat_engine::EngineHandle;
 use chat_engine::widgets::{self, Import, Kind, Manifest, Value, Values, Widget, WidgetError};
+use chat_render::fonts;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::StepAction;
 use gpui_kit::component::notification::Notification;
@@ -29,6 +30,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app_config::{AppConfig, edit_settings};
+use crate::font_picker::installed_system_fonts;
 use crate::ui::{Debouncer, card, confirm, open_folder, parse_number, report, stepped};
 use form::{Form, set};
 
@@ -111,6 +113,10 @@ pub struct WidgetsWindow {
     debounce: Debouncer,
     /// Why the last file picked couldn't be imported.
     import_error: Option<String>,
+    /// Installed OS font families (cached once when the window opens).
+    system_fonts: Vec<String>,
+    /// Valid font filenames found in `fonts/` (refreshed during `rescan`).
+    imported_fonts: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -158,6 +164,7 @@ impl WidgetsWindow {
             .first()
             .map(|entry| entry.name.clone())
             .unwrap_or_default();
+        let system_fonts = installed_system_fonts(cx);
         let mut view = Self {
             engine,
             config,
@@ -171,6 +178,8 @@ impl WidgetsWindow {
             form: None,
             debounce: Debouncer::default(),
             import_error: None,
+            system_fonts,
+            imported_fonts: Vec::new(),
             _subscriptions: subscriptions,
         };
         view.select(first, window, cx);
@@ -206,6 +215,10 @@ impl WidgetsWindow {
         self.config.read(cx).widgets_dir()
     }
 
+    fn fonts_dir(&self, cx: &App) -> PathBuf {
+        self.config.read(cx).fonts_dir()
+    }
+
     // ---- the list ----
 
     /// Shows the widget `name` on the right, with the values saved for it.
@@ -235,42 +248,63 @@ impl WidgetsWindow {
             .find(|entry| entry.name == self.selected)
             .and_then(|entry| entry.widget.as_ref().ok())
             .cloned();
-        self.form = widget.map(|widget| Form::new(widget, &values, window, cx));
+        self.form = widget.map(|widget| {
+            Form::new(
+                widget,
+                &values,
+                &self.system_fonts,
+                &self.imported_fonts,
+                window,
+                cx,
+            )
+        });
         cx.notify();
     }
 
-    /// Reads the widgets folder on a background executor so directory I/O
-    /// never blocks the UI thread.
+    /// Reads the widgets and fonts folders on a background executor so
+    /// directory I/O never blocks the UI thread.
     fn rescan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scan_gen += 1;
         let scan_gen = self.scan_gen;
         self.scanning = true;
         let dir = self.widgets_dir(cx);
-        let scanning = cx.background_executor().spawn(async move { scan(&dir) });
+        let fonts_dir = self.fonts_dir(cx);
+        let scanning = cx
+            .background_executor()
+            .spawn(async move { (scan(&dir), fonts::list(&fonts_dir)) });
         cx.spawn_in(window, async move |this, cx| {
-            let entries = scanning.await;
+            let (entries, imported_fonts) = scanning.await;
             let _ = this.update_in(cx, |view, window, cx| {
                 if view.scan_gen != scan_gen {
                     return;
                 }
                 view.scanning = false;
-                view.apply_scanned(entries, window, cx);
+                view.apply_scanned(entries, imported_fonts, window, cx);
             });
         })
         .detach();
     }
 
-    /// Applies freshly scanned entries. The form is only rebuilt if the
-    /// widget it shows changed its settings (or broke, or got fixed): an
-    /// edit to its look keeps what's being typed.
-    fn apply_scanned(&mut self, entries: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) {
-        if entries == self.entries {
+    /// Applies freshly scanned entries and imported fonts. The form is only
+    /// rebuilt if the widget it shows changed its settings (or broke, or got
+    /// fixed): an edit to its look keeps what's being typed.
+    fn apply_scanned(
+        &mut self,
+        entries: Vec<Entry>,
+        imported_fonts: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries_unchanged = entries == self.entries;
+        let fonts_unchanged = imported_fonts == self.imported_fonts;
+        if entries_unchanged && fonts_unchanged {
             return;
         }
         let now = shown(&entries, &self.selected);
         let changed = now != shown(&self.entries, &self.selected);
         let gone = now.is_none();
         self.entries = entries;
+        self.imported_fonts = imported_fonts;
         if gone {
             // Its file was deleted or renamed: show the first one instead.
             let first = self.entries.first().map(|e| e.name.clone());
@@ -294,6 +328,8 @@ impl WidgetsWindow {
                     .unwrap_or_default(),
             };
             self.open_form(values, window, cx);
+        } else if !fonts_unchanged && let Some(form) = &self.form {
+            form.refresh_fonts(&self.system_fonts, &self.imported_fonts, window, cx);
         }
         cx.notify();
     }
@@ -399,8 +435,9 @@ impl WidgetsWindow {
                 Ok(entries) => {
                     if view.scan_gen == scan_gen {
                         view.scanning = false;
+                        let imported_fonts = view.imported_fonts.clone();
                         // If it replaced the widget shown, apply_scanned updates the form.
-                        view.apply_scanned(entries, window, cx);
+                        view.apply_scanned(entries, imported_fonts, window, cx);
                     }
                     if view.selected != import.widget.name {
                         view.select(import.widget.name.clone(), window, cx);
@@ -482,7 +519,8 @@ impl WidgetsWindow {
                     );
                     if view.scan_gen == scan_gen {
                         view.scanning = false;
-                        view.apply_scanned(entries, window, cx);
+                        let imported_fonts = view.imported_fonts.clone();
+                        view.apply_scanned(entries, imported_fonts, window, cx);
                     }
                 }
             });
@@ -622,6 +660,93 @@ impl WidgetsWindow {
         self.debounce.cancel();
         self.apply(cx);
         cx.notify();
+    }
+
+    /// Resets a font setting back to its default (triggered by clearing the
+    /// font dropdown).
+    pub(super) fn reset_font_setting(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.form
+            && let Some(setting) = form.widget.manifest.settings.get(index)
+        {
+            set(&mut form.values, setting, setting.default_value());
+            form.refresh_fonts(&self.system_fonts, &self.imported_fonts, window, cx);
+            self.debounce.cancel();
+            self.apply(cx);
+            cx.notify();
+        }
+    }
+
+    /// Opens a native file dialog to import a `.ttf`/`.otf`/`.woff2`/`.woff`
+    /// file into `fonts/`, then selects it for setting `index`.
+    pub(super) fn import_font_for_setting(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let widget_name = self.selected.clone();
+        let fonts_dir = self.fonts_dir(cx);
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import a font file (.ttf, .otf, .woff2, .woff)".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = paths.await;
+            let path = match result {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) | Err(_) => None,
+                Ok(Err(e)) => {
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        report(window, cx, format!("Couldn't open the file dialog ({e})."));
+                    });
+                    None
+                }
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let importing = cx.background_executor().spawn(async move {
+                let filename = fonts::import(&fonts_dir, &path)?;
+                let all = fonts::list(&fonts_dir);
+                Ok::<_, anyhow::Error>((filename, all))
+            });
+            let outcome = importing.await;
+            let _ = this.update_in(cx, |view, window, cx| match outcome {
+                Ok((filename, imported_fonts)) => {
+                    view.imported_fonts = imported_fonts;
+                    let label = fonts::display_name(&filename);
+                    let value = Value::Text(fonts::format_file_value(&filename));
+                    if let Some(form) = &mut view.form
+                        && form.widget.name == widget_name
+                    {
+                        if let Some(setting) = form.widget.manifest.settings.get(index) {
+                            set(&mut form.values, setting, value);
+                        }
+                        form.refresh_fonts(&view.system_fonts, &view.imported_fonts, window, cx);
+                        view.debounce.cancel();
+                        view.apply(cx);
+                    }
+                    window.push_notification(
+                        Notification::success(format!("Imported font \"{label}\"")),
+                        cx,
+                    );
+                    cx.notify();
+                }
+                Err(e) => report(window, cx, format!("Couldn't import font: {e:#}")),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_fonts_folder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        open_folder(&self.fonts_dir(cx), window, cx);
     }
 
     /// Takes the typed values in and saves the widget's values (none at all
@@ -1508,5 +1633,172 @@ mod tests {
         // The grid starts at min, with min's decimals.
         assert_eq!(stepped(0.25, Up, 0.25, 10., 1.), 1.25);
         assert_eq!(stepped(1., Up, 0.25, 10., 1.), 1.25);
+    }
+
+    #[gpui_kit::test]
+    fn danmaku_and_timer_use_font_picker_and_preserve_legacy_fonts(cx: &mut TestAppContext) {
+        let ui = open(cx, |config, _| {
+            // Simulate a legacy plain font name saved before `type: "font"` existed.
+            config.settings.profile.widgets.insert(
+                "timer".into(),
+                Values::from([("font".into(), Value::Text("Georgia".into()))]),
+            );
+        });
+
+        // Drop a valid imported font into `fonts/` and trigger a rescan.
+        let fonts_dir = ConfigFile::fonts_dir(&ui.dir);
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        std::fs::write(fonts_dir.join("CustomFont.woff2"), b"wOF2dummy").unwrap();
+        cx.update_window(ui.window.into(), |_, window, cx| {
+            ui.view().update(cx, |view, cx| view.rescan(window, cx));
+        })
+        .unwrap();
+        run_until(cx, |cx| {
+            ui.view()
+                .read_with(cx, |v, _| v.imported_fonts == vec!["CustomFont.woff2"])
+        });
+
+        // Select Danmaku and pick the imported font.
+        cx.update_window(ui.window.into(), |_, window, cx| {
+            ui.view()
+                .update(cx, |view, cx| view.select("danmaku".into(), window, cx));
+        })
+        .unwrap();
+        let danmaku_font = ui.view().read_with(cx, |v, _| {
+            let form = v.form.as_ref().unwrap();
+            let i = form
+                .widget
+                .manifest
+                .settings
+                .iter()
+                .position(|s| s.name == "font")
+                .expect("danmaku has a font setting");
+            assert!(form.font_selects[i].is_some());
+            i
+        });
+        cx.update_window(ui.window.into(), |_, _, cx| {
+            ui.view().update(cx, |view, cx| {
+                view.pick(
+                    danmaku_font,
+                    Value::Text("file:CustomFont.woff2".into()),
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        run_until(cx, |_| {
+            ui.saved_value("danmaku", "font") == Some(Value::Text("file:CustomFont.woff2".into()))
+        });
+
+        // Copy URL carries the imported font cleanly.
+        act(cx, &ui, |window, cx| window.click("widget-copy", cx));
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("URL copied");
+        assert!(
+            copied.ends_with("/widgets/danmaku?font=file%3ACustomFont.woff2"),
+            "unexpected URL: {copied}"
+        );
+
+        // Clearing the font resets it back to the default (removed from saved values).
+        cx.update_window(ui.window.into(), |_, window, cx| {
+            ui.view().update(cx, |view, cx| {
+                view.reset_font_setting(danmaku_font, window, cx);
+            });
+        })
+        .unwrap();
+        run_until(cx, |_| ui.saved_value("danmaku", "font").is_none());
+
+        // Select Timer: the legacy bare `"Georgia"` value shows up selected as `"system:Georgia"`.
+        cx.update_window(ui.window.into(), |_, window, cx| {
+            ui.view()
+                .update(cx, |view, cx| view.select("timer".into(), window, cx));
+        })
+        .unwrap();
+        let timer_selected = ui.view().read_with(cx, |v, cx| {
+            let form = v.form.as_ref().unwrap();
+            let i = form
+                .widget
+                .manifest
+                .settings
+                .iter()
+                .position(|s| s.name == "font")
+                .expect("timer has a font setting");
+            form.font_selects[i]
+                .as_ref()
+                .expect("timer font uses picker")
+                .read(cx)
+                .selected_value()
+                .cloned()
+        });
+        assert_eq!(timer_selected, Some("system:Georgia".to_string()));
+    }
+
+    #[gpui_kit::test]
+    fn timer_datetime_picker_round_trips_into_saved_values_and_url(cx: &mut TestAppContext) {
+        let ui = open(cx, |config, _| {
+            config.settings.profile.widgets.insert(
+                "timer".into(),
+                Values::from([
+                    ("mode".into(), Value::Text("until".into())),
+                    ("target".into(), Value::Text("2027-01-01T00:00".into())),
+                ]),
+            );
+        });
+
+        cx.update_window(ui.window.into(), |_, window, cx| {
+            ui.view()
+                .update(cx, |view, cx| view.select("timer".into(), window, cx));
+        })
+        .unwrap();
+
+        let (target_idx, initial) = ui.view().read_with(cx, |v, cx| {
+            let form = v.form.as_ref().unwrap();
+            let i = form
+                .widget
+                .manifest
+                .settings
+                .iter()
+                .position(|s| s.name == "target")
+                .expect("timer has a target datetime setting");
+            let picker = form.datetime_pickers[i]
+                .as_ref()
+                .expect("target uses DatePickerState");
+            (i, picker.read(cx).date_time().start())
+        });
+        let expected_initial =
+            jiff1::civil::DateTime::strptime("%Y-%m-%dT%H:%M", "2027-01-01T00:00").unwrap();
+        assert_eq!(initial, Some(expected_initial));
+
+        // Copy URL carries both `mode=until` and the encoded ISO target.
+        act(cx, &ui, |window, cx| window.click("widget-copy", cx));
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("URL copied");
+        assert!(
+            copied.ends_with("/widgets/timer?mode=until&target=2027-01-01T00%3A00"),
+            "unexpected URL: {copied}"
+        );
+
+        // Changing the DatePicker value updates saved settings and URL.
+        let new_dt =
+            jiff1::civil::DateTime::strptime("%Y-%m-%dT%H:%M", "2027-06-15T18:30").unwrap();
+        cx.update_window(ui.window.into(), |_, window, cx| {
+            let picker = ui.view().read(cx).form.as_ref().unwrap().datetime_pickers[target_idx]
+                .clone()
+                .unwrap();
+            picker.update(cx, |state, cx| {
+                state.set_date_time(new_dt, window, cx);
+                cx.emit(gpui_kit::component::date_picker::DatePickerEvent::Change(
+                    state.date_time(),
+                ));
+            });
+        })
+        .unwrap();
+        run_until(cx, |_| {
+            ui.saved_value("timer", "target") == Some(Value::Text("2027-06-15T18:30".into()))
+        });
     }
 }

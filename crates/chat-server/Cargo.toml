@@ -11,6 +11,7 @@ anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
 futures-util.workspace = true
+jiff.workspace = true
 # Downloads avatars for the overlay (see `avatars`).
 reqwest.workspace = true
 serde.workspace = true
@@ -25,7 +26,6 @@ tracing.workspace = true
 # Paused, fast-forwarding clock for exact timing tests (`start_paused`);
 # test builds only.
 tokio = { workspace = true, features = ["test-util"] }
-jiff.workspace = true
 # A WebSocket client for the API's tests.
 tokio-tungstenite.workspace = true
 # The schema test (tests/api_schema.rs) needs the JSON Schema derives, which

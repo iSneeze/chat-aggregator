@@ -4,8 +4,6 @@
 //! themes and custom theme folders get color pickers, number steppers,
 //! switches, and segmented choices without hardcoded per-theme UI code.
 
-use std::collections::HashMap;
-
 use chat_engine::theme_options::{
     OptionKind, ThemeManifest, ThemeOption, ThemeValue, ThemeValues, normalize_hex_color,
 };
@@ -15,9 +13,7 @@ use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, Colo
 use gpui_kit::component::input::{
     InputEvent, InputState, MaskPattern, NumberInput, NumberInputEvent, NumberStep,
 };
-use gpui_kit::component::select::{
-    SearchableVec, Select, SelectEvent, SelectGroup, SelectItem, SelectState,
-};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, IconName, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,109 +21,20 @@ use gpui_kit::*;
 
 use super::ThemesWindow;
 use super::palette::SuggestedPalette;
+use crate::font_picker::{FontSelectDelegate, build_font_groups, sync_font_select};
 use crate::ui::{choice, parse_number, segmented};
 
 /// Fixed label column width so controls align vertically down the form.
 const LABEL_WIDTH: Pixels = px(136.);
 
-/// One installed or imported font item in a `type = "font"` searchable picker.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FontItem {
-    pub(super) title: SharedString,
-    pub(super) value: String,
-}
-
-impl SelectItem for FontItem {
-    type Value = String;
-
-    fn title(&self) -> SharedString {
-        self.title.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.value
-    }
-}
-
-pub(super) type FontSelectDelegate = SearchableVec<SelectGroup<FontItem>>;
-
-/// Builds the grouped searchable font list (`Imported fonts` + `Installed fonts`),
-/// preserving `selected` as a fallback entry if a saved font isn't currently on
-/// disk or installed on this machine.
-pub(super) fn build_font_groups(
-    system_fonts: &[String],
-    imported_fonts: &[String],
-    selected: Option<&str>,
-) -> FontSelectDelegate {
-    let mut groups = Vec::new();
-
-    // Disambiguate imported files that share a stem (e.g. Foo.ttf + Foo.woff2).
-    let mut stem_counts: HashMap<String, usize> = HashMap::new();
-    for file in imported_fonts {
-        *stem_counts
-            .entry(fonts::display_name(file).to_lowercase())
-            .or_insert(0) += 1;
-    }
-
-    let mut imported_items: Vec<FontItem> = imported_fonts
-        .iter()
-        .map(|file| {
-            let stem = fonts::display_name(file);
-            let title = if stem_counts.get(&stem.to_lowercase()).copied().unwrap_or(0) > 1 {
-                file.clone()
-            } else {
-                stem
-            };
-            FontItem {
-                title: title.into(),
-                value: fonts::format_file_value(file),
-            }
-        })
-        .collect();
-
-    if let Some(raw) = selected
-        && let FontSelection::File(file) = fonts::parse_selection(raw)
-        && !imported_fonts.iter().any(|f| f == file)
-    {
-        imported_items.insert(
-            0,
-            FontItem {
-                title: format!("{} (missing)", fonts::display_name(file)).into(),
-                value: fonts::format_file_value(file),
-            },
-        );
-    }
-
-    if !imported_items.is_empty() {
-        groups.push(SelectGroup::new("Imported fonts").items(imported_items));
-    }
-
-    let mut system_items: Vec<FontItem> = system_fonts
-        .iter()
-        .map(|family| FontItem {
-            title: family.clone().into(),
-            value: fonts::format_system_value(family),
-        })
-        .collect();
-
-    if let Some(raw) = selected
-        && let FontSelection::System(family) = fonts::parse_selection(raw)
-        && !system_fonts.iter().any(|f| f == family)
-    {
-        system_items.insert(
-            0,
-            FontItem {
-                title: format!("{family} (not installed)").into(),
-                value: fonts::format_system_value(family),
-            },
-        );
-    }
-
-    if !system_items.is_empty() {
-        groups.push(SelectGroup::new("Installed fonts").items(system_items));
-    }
-
-    SearchableVec::new(groups)
+/// Returns `Some(current_font)` when it is a custom installed/imported font
+/// (not a curated theme preset).
+fn custom_font_selection(current_font: &str) -> Option<&str> {
+    matches!(
+        fonts::parse_selection(current_font),
+        FontSelection::System(_) | FontSelection::File(_)
+    )
+    .then_some(current_font)
 }
 
 /// The live customization form for one theme.
@@ -337,7 +244,14 @@ impl Form {
                 }
                 (OptionKind::Font { .. }, ThemeValue::Text(font)) => {
                     if let Some(select) = &self.font_selects[i] {
-                        sync_font_select(select, &font, system_fonts, imported_fonts, window, cx);
+                        sync_font_select(
+                            select,
+                            custom_font_selection(&font),
+                            system_fonts,
+                            imported_fonts,
+                            window,
+                            cx,
+                        );
                     }
                 }
                 _ => {}
@@ -359,7 +273,14 @@ impl Form {
                 continue;
             };
             if let ThemeValue::Text(font) = self.current(opt) {
-                sync_font_select(select, &font, system_fonts, imported_fonts, window, cx);
+                sync_font_select(
+                    select,
+                    custom_font_selection(&font),
+                    system_fonts,
+                    imported_fonts,
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -370,31 +291,6 @@ impl Form {
             .cloned()
             .unwrap_or_else(|| opt.default_value())
     }
-}
-
-/// Updates a font picker's items and selection for `current_font` without
-/// emitting a `Confirm` event.
-fn sync_font_select(
-    select: &Entity<SelectState<FontSelectDelegate>>,
-    current_font: &str,
-    system_fonts: &[String],
-    imported_fonts: &[String],
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let custom = matches!(
-        fonts::parse_selection(current_font),
-        FontSelection::System(_) | FontSelection::File(_)
-    )
-    .then_some(current_font);
-    let groups = build_font_groups(system_fonts, imported_fonts, custom);
-    select.update(cx, |state, cx| {
-        state.set_items(groups, window, cx);
-        match custom {
-            Some(val) => state.set_selected_value(&val.to_string(), window, cx),
-            None => state.set_selected_index(None, window, cx),
-        }
-    });
 }
 
 /// Inserts `value` for `opt`, or removes it if it equals the option's default.

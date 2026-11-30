@@ -30,6 +30,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app_config::{AppConfig, edit_settings};
+use crate::font_picker::installed_system_fonts;
 use crate::ui::{
     Debouncer, card, choice, confirm, open_folder, parse_number, report, segmented, stepped,
 };
@@ -65,23 +66,6 @@ fn builtin_entries() -> Vec<Entry> {
             manifest: Ok(b.manifest().clone()),
         })
         .collect()
-}
-
-/// Collects installed OS font family names (Windows DirectWrite / Linux
-/// fontconfig via GPUI), deduplicated and sorted case-insensitively.
-fn installed_system_fonts(cx: &App) -> Vec<String> {
-    let mut seen = std::collections::BTreeMap::<String, String>::new();
-    for name in cx.text_system().all_font_names() {
-        let trimmed = name.trim();
-        // Skip internal dot-prefixed UI fonts and any name that isn't safe
-        // inside a CSS font-family declaration.
-        if trimmed.starts_with('.') || !fonts::is_valid_system_font(trimmed) {
-            continue;
-        }
-        seen.entry(trimmed.to_lowercase())
-            .or_insert_with(|| trimmed.to_string());
-    }
-    seen.into_values().collect()
 }
 
 /// Scans built-in themes plus folders in `themes_dir` off the UI thread.

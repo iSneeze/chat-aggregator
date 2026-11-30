@@ -74,6 +74,11 @@
       "help": "Until an emote has faded away."
     },
     {
+      "name": "stagger", "label": "Burst spacing", "type": "number", "default": 250,
+      "min": 0, "max": 2500, "step": 50, "unit": "ms",
+      "help": "Time between messages arriving in a burst (capped at 2.5 s total delay in big bursts). 0: off, show every message at once."
+    },
+    {
       "name": "margin", "label": "Side margin", "type": "number", "default": 50,
       "min": 0, "max": 2000, "step": 10, "unit": "px",
       "help": "Kept free at the left and right edges."
@@ -178,6 +183,7 @@ const CONFIG = {
   party: SETTINGS.mode !== "calm",
   size: SETTINGS.size,
   life: SETTINGS.life,
+  stagger: SETTINGS.stagger, // ms between messages in a burst (0: off)
   margin: SETTINGS.margin,
   // Fractions of the page height, the lower first: the settings block
   // can't say that one must be below the other, so a reversed pair is
@@ -194,6 +200,8 @@ if (bg && CSS.supports("color", bg)) document.body.style.background = bg;
 const MAX_PER_MESSAGE = 20; // one chatter pasting 200 emotes sends up 20
 const MAX_ON_SCREEN = 300;  // keeps OBS's frame rate safe in a busy chat
 const STAGGER = 0.08;       // s between the emotes of one message
+const MAX_STAGGER_DELAY = 2500; // ms cap on how long a queued message may wait
+const MAX_QUEUE = 120;      // queued messages at most; oldest dropped in a flood
 const NORMAL = 1, BIG = 2, STICKER = 3; // size multipliers
 
 // ------------------------------------------------------------------ canvas
@@ -217,24 +225,52 @@ function resize() {
 // a ready picture is much cheaper than fillText or a shadow every frame,
 // which is what keeps hundreds of emotes smooth.
 
+// Failed emote loads (e.g. yt3.ggpht.com 429 rate limits) retry after a
+// cooldown instead of poisoning the cache for the rest of the stream.
+const IMAGE_RETRY_FIRST = 5000;  // ms before the first retry
+const IMAGE_RETRY_MAX = 60000;   // ms cap on exponential backoff
+const IMAGE_STALE = 15000;       // ms before a stuck load may be retried
+
 const images = new Map(); // url → sprite
 function imageSprite(url) {
   // Only real web images: the URL comes from chat data.
   if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return null;
   url = sharper(url);
+  const now = performance.now();
   let sprite = images.get(url);
-  if (!sprite) {
+  const retry = sprite && (
+    (sprite.failed && now >= sprite.retryAt) ||
+    (!sprite.ready && !sprite.failed && now - sprite.startedAt >= IMAGE_STALE)
+  );
+  if (!sprite || retry) {
     if (images.size > 500) images.clear(); // floating sprites keep their own reference
+    const failures = retry ? sprite.failures : 0;
     const img = new Image();
     img.decoding = "async";
-    sprite = { source: img, ready: false, failed: false, aspect: 1 };
+    sprite = {
+      source: img,
+      ready: false,
+      failed: false,
+      aspect: 1,
+      startedAt: now,
+      retryAt: 0,
+      failures,
+    };
+    const fail = () => {
+      sprite.failed = true;
+      sprite.failures = Math.min(sprite.failures + 1, 10);
+      const delay = Math.min(IMAGE_RETRY_MAX, IMAGE_RETRY_FIRST * (2 ** (sprite.failures - 1)));
+      sprite.retryAt = performance.now() + delay;
+    };
     img.onload = () => {
+      if (!img.naturalWidth || !img.naturalHeight) return fail();
       // Wide emotes keep their shape (within reason).
       const aspect = img.naturalWidth / img.naturalHeight;
       sprite.aspect = Number.isFinite(aspect) ? Math.min(4, Math.max(0.25, aspect)) : 1;
+      sprite.failures = 0;
       sprite.ready = true;
     };
-    img.onerror = () => (sprite.failed = true);
+    img.onerror = fail;
     img.src = url;
     images.set(url, sprite);
   }
@@ -363,14 +399,60 @@ function* emojiIn(text) {
   }
 }
 
+// Burst pacing: spreads messages arriving together (e.g. a YouTube batch) by
+// `CONFIG.stagger` ms, compressing the gap in big bursts so none waits longer
+// than `MAX_STAGGER_DELAY` (same math as chat-server's stagger.rs). Emotes
+// within a single message keep their own `STAGGER` (80 ms) spacing.
+const messageQueue = [];
+let lastRelease = -Infinity;
+
+function nextReleaseAt() {
+  if (!messageQueue.length) return Infinity;
+  const front = messageQueue[0].arrived;
+  if (lastRelease === -Infinity) return front; // nothing shown yet: right away
+  const backDeadline = messageQueue[messageQueue.length - 1].arrived + MAX_STAGGER_DELAY;
+  const gap = Math.min(
+    CONFIG.stagger,
+    Math.max(0, backDeadline - lastRelease) / messageQueue.length,
+  );
+  return Math.max(front, Math.min(lastRelease + gap, front + MAX_STAGGER_DELAY));
+}
+
+function emitMessage(entry) {
+  entry.sprites.forEach((sprite, i) => spawn(sprite, entry.paid ? BIG : NORMAL, i * STAGGER));
+  if (entry.sticker) spawn(entry.sticker, STICKER, entry.sprites.length * STAGGER);
+  if (CONFIG.party) {
+    // Paid and member events lift the mood even without emotes.
+    if (entry.paid) addHype(4 + entry.tier * 2);
+    else if (entry.kind === "membership" || entry.kind === "gift") addHype(6);
+    if (entry.paid && !entry.sprites.length) fountain(W * (0.2 + Math.random() * 0.6), 24 + entry.tier * 4);
+  }
+}
+
+function drainQueue(now) {
+  if (document.hidden) {
+    messageQueue.length = 0;
+    return;
+  }
+  while (messageQueue.length) {
+    const releaseAt = nextReleaseAt();
+    if (now < releaseAt) break;
+    const entry = messageQueue.shift();
+    lastRelease = releaseAt;
+    emitMessage(entry);
+  }
+}
+
 function onChatEvent(event) {
   // delete/clear_* need nothing: an emote is gone after a few seconds anyway.
-  if (event?.type !== "message") return;
+  if (event?.type !== "message" || document.hidden) return;
   const kind = event.kind?.type;
   const text = typeof event.text === "string" ? event.text : "";
   const emotes = Array.isArray(event.emotes) ? event.emotes : [];
   const paid = kind === "donation" || kind === "special";
 
+  // Preload images right away so they're ready while the message waits in the
+  // stagger queue.
   const sprites = [];
   collect: for (const part of partsOf(text, emotes)) {
     if (part.emote) {
@@ -384,23 +466,29 @@ function onChatEvent(event) {
     }
     if (sprites.length >= MAX_PER_MESSAGE) break;
   }
-  sprites.forEach((sprite, i) => spawn(sprite, paid ? BIG : NORMAL, i * STAGGER));
 
+  let sticker = null;
   if (kind === "special") {
     // A sticker or gift: its picture big and near the middle, after the
     // message's own emotes.
-    const picture = imageSprite(event.kind.image_url)
+    sticker = imageSprite(event.kind.image_url)
       ?? (CONFIG.sticker ? glyphSprite(CONFIG.sticker) : null);
-    if (picture) spawn(picture, STICKER, sprites.length * STAGGER);
   }
 
-  if (CONFIG.party) {
-    // Paid and member events lift the mood even without emotes.
-    const tier = Number.isFinite(event.kind?.tier) ? event.kind.tier : 1;
-    if (paid) addHype(4 + tier * 2);
-    else if (kind === "membership" || kind === "gift") addHype(6);
-    if (paid && !sprites.length) fountain(W * (0.2 + Math.random() * 0.6), 24 + tier * 4);
+  const tier = Number.isFinite(event.kind?.tier) ? event.kind.tier : 1;
+  const liftsMood = CONFIG.party && (paid || kind === "membership" || kind === "gift");
+  // Plain text without emotes/emojis takes no pacing slot.
+  if (!sprites.length && !sticker && !liftsMood) return;
+
+  const now = performance.now();
+  const entry = { sprites, sticker, paid, kind, tier, arrived: now };
+  if (CONFIG.stagger <= 0) {
+    emitMessage(entry);
+    return;
   }
+  messageQueue.push(entry);
+  if (messageQueue.length > MAX_QUEUE) messageQueue.splice(0, messageQueue.length - MAX_QUEUE);
+  drainQueue(now);
 }
 
 // --------------------------------------------------------------- floaters
@@ -678,6 +766,7 @@ function frame(now) {
   // Capped, so a hidden tab (or OBS source) doesn't jump ahead at once.
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
+  drainQueue(now);
   update(dt);
   draw();
   requestAnimationFrame(frame);

@@ -27,6 +27,7 @@ mod app_config;
 mod app_view;
 mod appearance;
 mod emoji_import;
+mod font_picker;
 mod logging;
 mod manual_window;
 mod paid;
