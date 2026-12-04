@@ -97,6 +97,8 @@ struct Draft {
     api: bool,
     api_key: String,
     learn_emojis: bool,
+    seventv: bool,
+    seventv_mirror_twitch: bool,
     /// What the overlay leaves out, sorted (so the file doesn't change
     /// with the order switches were flipped in).
     hide: Vec<Hide>,
@@ -119,6 +121,8 @@ impl Draft {
             api: server.api,
             api_key: settings.youtube.api_key.clone().unwrap_or_default(),
             learn_emojis: settings.youtube.learn_emojis,
+            seventv: settings.emotes.seventv,
+            seventv_mirror_twitch: settings.emotes.seventv_mirror_twitch,
             hide: settings.profile.overlay.hide.clone(),
             tip_currency: settings.profile.tips.currency.clone(),
             tip_tiers: settings.profile.tips.tiers.map(|amount| amount.to_string()),
@@ -173,6 +177,8 @@ impl Draft {
         settings.profile.overlay.hide = self.hide;
         settings.youtube.api_key = Some(self.api_key).filter(|key| !key.is_empty());
         settings.youtube.learn_emojis = self.learn_emojis;
+        settings.emotes.seventv = self.seventv;
+        settings.emotes.seventv_mirror_twitch = self.seventv_mirror_twitch;
     }
 }
 
@@ -354,6 +360,14 @@ impl SettingsWindow {
         self.apply_now(|draft| draft.learn_emojis = on, cx);
     }
 
+    fn set_seventv(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.apply_now(|draft| draft.seventv = on, cx);
+    }
+
+    fn set_seventv_mirror_twitch(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.apply_now(|draft| draft.seventv_mirror_twitch = on, cx);
+    }
+
     /// Shows (`on`) or hides the overlay's messages of `items`.
     fn set_shown(&mut self, items: &[Hide], on: bool, cx: &mut Context<Self>) {
         self.apply_now(
@@ -486,6 +500,31 @@ impl SettingsWindow {
                 move |on, cx| {
                     if let Some(view) = write.upgrade() {
                         view.update(cx, |this, cx| this.set_learn_emojis(on, cx));
+                    }
+                },
+            )
+        };
+        let seventv = {
+            let (read, write) = (view.clone(), view.clone());
+            SettingField::switch(
+                move |cx| read.upgrade().is_some_and(|view| view.read(cx).draft.seventv),
+                move |on, cx| {
+                    if let Some(view) = write.upgrade() {
+                        view.update(cx, |this, cx| this.set_seventv(on, cx));
+                    }
+                },
+            )
+        };
+        let seventv_mirror_twitch = {
+            let (read, write) = (view.clone(), view.clone());
+            SettingField::switch(
+                move |cx| {
+                    read.upgrade()
+                        .is_some_and(|view| view.read(cx).draft.seventv_mirror_twitch)
+                },
+                move |on, cx| {
+                    if let Some(view) = write.upgrade() {
+                        view.update(cx, |this, cx| this.set_seventv_mirror_twitch(on, cx));
                     }
                 },
             )
@@ -692,6 +731,19 @@ impl SettingsWindow {
                              read from YouTube's own chat page (no login). Remembered \
                              per channel in the settings folder.",
                         ),
+                    SettingItem::new("7TV emotes", seventv.default_value(true)).description(
+                        "Shows 7TV global and channel emotes on Twitch and YouTube \
+                         (fetched from 7tv.app, no login).",
+                    ),
+                    SettingItem::new(
+                        "Mirror Twitch 7TV emotes",
+                        seventv_mirror_twitch.default_value(false),
+                    )
+                    .description(
+                        "Uses your connected Twitch channel's 7TV emotes on other platforms \
+                         too (YouTube, Picarto, RPlay). Handy when multistreaming without \
+                         linking those accounts on 7tv.app. Applies to new messages right away.",
+                    ),
                 ]),
             ),
         ]

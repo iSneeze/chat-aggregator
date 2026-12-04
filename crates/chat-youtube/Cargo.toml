@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chat-7tv = { path = "../chat-7tv" }
 chat-core = { path = "../chat-core" }
 tonic = { version = "0.13", features = ["tls-aws-lc", "tls-webpki-roots"] }
 prost = "0.13"

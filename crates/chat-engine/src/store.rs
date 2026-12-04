@@ -129,6 +129,7 @@ impl ProfileStore {
         let Settings {
             server,
             youtube,
+            emotes,
             app,
             profile,
         } = settings;
@@ -136,6 +137,7 @@ impl ProfileStore {
             profile: self.profile.clone(),
             server,
             youtube,
+            emotes,
             app,
         };
         let profile = ProfileFile::new(profile, sources);

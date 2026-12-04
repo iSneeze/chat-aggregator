@@ -1,12 +1,16 @@
 use std::collections::HashSet;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::Context;
+use chat_7tv::{EmoteMap as SevenTvEmotes, Platform as SevenTvPlatform};
 use chat_core::{
     Activity, Author, ChatEvent, ChatMessage, ChatPlatform, ChatSource, EmoteRef, MessageKind,
     Reporter,
 };
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use twitch_irc::login::StaticLoginCredentials;
 use twitch_irc::message::{
@@ -19,8 +23,34 @@ mod badges;
 
 use badges::BadgeMap;
 
+/// Callback invoked whenever a [`TwitchSource`] loads its 7TV emote map.
+pub type SevenTvSink = Arc<dyn Fn(SevenTvEmotes) + Send + Sync>;
+
 pub struct TwitchSource {
     pub channel: String,
+    /// Fetch 7TV global and channel emotes from `api.7tv.app` (no login).
+    pub seventv: bool,
+    /// Optional sink notified with this channel's loaded 7TV emotes (used to
+    /// mirror Twitch 7TV emotes onto other platforms).
+    pub on_seventv: Option<SevenTvSink>,
+}
+
+/// Aborts all background metadata tasks when `TwitchSource::run` returns or
+/// is cancelled.
+struct BackgroundTasks(Vec<JoinHandle<()>>);
+
+impl BackgroundTasks {
+    fn push(&mut self, handle: JoinHandle<()>) {
+        self.0.push(handle);
+    }
+}
+
+impl Drop for BackgroundTasks {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
 }
 
 /// Turns what a user typed ("#Some_Channel ") into a valid Twitch login
@@ -40,41 +70,106 @@ impl ChatSource for TwitchSource {
     async fn run(self, tx: mpsc::Sender<ChatEvent>, activity: Reporter) -> anyhow::Result<()> {
         activity.set(Activity::Connecting);
         let channel = self.channel.to_lowercase();
+        let seventv_enabled = self.seventv;
+        let on_seventv = self.on_seventv;
         let badge_map = Arc::new(RwLock::new(BadgeMap::builtin()));
-        let badge_task = tokio::spawn({
+        let seventv_map = Arc::new(RwLock::new(SevenTvEmotes::default()));
+        let seventv_channel_started = Arc::new(AtomicBool::new(false));
+        let mut bg = BackgroundTasks(Vec::new());
+
+        bg.push(tokio::spawn({
             let channel = channel.clone();
             let badge_map = Arc::clone(&badge_map);
+            let seventv_map = Arc::clone(&seventv_map);
+            let seventv_channel_started = Arc::clone(&seventv_channel_started);
+            let on_seventv = on_seventv.clone();
             async move {
-                match BadgeMap::fetch_for_channel(&channel).await {
-                    Ok(fetched) => {
-                        debug!(channel, count = fetched.len(), "loaded Twitch chat badges");
+                let user_id = match BadgeMap::fetch_for_channel(&channel).await {
+                    Ok(meta) => {
+                        debug!(
+                            channel,
+                            count = meta.badges.len(),
+                            user_id = ?meta.user_id,
+                            "loaded Twitch chat badges"
+                        );
                         if let Ok(mut guard) = badge_map.write() {
-                            *guard = fetched;
+                            *guard = meta.badges;
                         }
+                        meta.user_id
                     }
                     Err(e) => {
                         warn!(
                             channel,
                             "couldn't load Twitch channel badges, using built-in icons: {e:#}"
                         );
+                        None
+                    }
+                };
+                if !seventv_enabled {
+                    return;
+                }
+                if let Some(user_id) = user_id {
+                    if !seventv_channel_started.swap(true, Ordering::AcqRel) {
+                        load_seventv_for_channel(
+                            &channel,
+                            &user_id,
+                            &seventv_map,
+                            on_seventv.as_ref(),
+                        )
+                        .await;
+                    }
+                } else {
+                    match chat_7tv::fetch_global_only().await {
+                        Ok(global) => {
+                            debug!(
+                                channel,
+                                count = global.len(),
+                                "loaded 7TV global emotes (waiting for Twitch room-id for channel set)"
+                            );
+                            let mut applied = false;
+                            if let Ok(mut guard) = seventv_map.write()
+                                && guard.is_empty()
+                            {
+                                *guard = global.clone();
+                                applied = true;
+                            }
+                            if applied
+                                && let Some(sink) = &on_seventv
+                            {
+                                sink(global);
+                            }
+                        }
+                        Err(e) => {
+                            warn!(channel, "couldn't load 7TV global emotes: {e:#}");
+                        }
                     }
                 }
             }
-        });
+        }));
 
         let config = ClientConfig::new_simple(StaticLoginCredentials::anonymous());
         let (mut incoming_messages, client) =
             TwitchIRCClient::<SecureTCPTransport, StaticLoginCredentials>::new(config);
 
-        let join_result = client
-            .join(channel)
-            .context("failed to join Twitch channel");
-        if let Err(e) = join_result {
-            badge_task.abort();
-            return Err(e);
-        }
+        client
+            .join(channel.clone())
+            .context("failed to join Twitch channel")?;
 
         while let Some(message) = incoming_messages.recv().await {
+            if seventv_enabled
+                && !seventv_channel_started.load(Ordering::Acquire)
+                && let Some(room_id) = irc_channel_id(&message)
+                && !seventv_channel_started.swap(true, Ordering::AcqRel)
+            {
+                let channel = channel.clone();
+                let room_id = room_id.to_owned();
+                let seventv_map = Arc::clone(&seventv_map);
+                let on_seventv = on_seventv.clone();
+                bg.push(tokio::spawn(async move {
+                    load_seventv_for_channel(&channel, &room_id, &seventv_map, on_seventv.as_ref())
+                        .await;
+                }));
+            }
             match message {
                 // Twitch confirms our (anonymous) join before any chat
                 // arrives. A channel that doesn't exist never confirms, so
@@ -88,8 +183,9 @@ impl ChatSource for TwitchSource {
                 _ => {}
             }
             let event = {
-                let guard = badge_map.read().unwrap_or_else(|e| e.into_inner());
-                convert(message, &guard)
+                let badges = badge_map.read().unwrap_or_else(|e| e.into_inner());
+                let seventv = seventv_map.read().unwrap_or_else(|e| e.into_inner());
+                convert(message, &badges, &seventv)
             };
             let Some(event) = event else {
                 continue;
@@ -99,19 +195,62 @@ impl ChatSource for TwitchSource {
                 break;
             }
         }
-        badge_task.abort();
         Ok(())
     }
+}
+
+async fn load_seventv_for_channel(
+    channel: &str,
+    user_id: &str,
+    seventv_map: &RwLock<SevenTvEmotes>,
+    on_seventv: Option<&SevenTvSink>,
+) {
+    match chat_7tv::fetch_for_channel(SevenTvPlatform::Twitch, user_id).await {
+        Ok(set) => {
+            debug!(
+                channel,
+                user_id,
+                emote_set_id = ?set.emote_set_id,
+                count = set.emotes.len(),
+                "loaded 7TV emotes for Twitch channel"
+            );
+            if let Ok(mut guard) = seventv_map.write() {
+                *guard = set.emotes.clone();
+            }
+            if let Some(sink) = on_seventv {
+                sink(set.emotes);
+            }
+        }
+        Err(e) => {
+            warn!(channel, user_id, "couldn't load 7TV emotes: {e:#}");
+        }
+    }
+}
+
+fn irc_channel_id(message: &ServerMessage) -> Option<&str> {
+    let id = match message {
+        ServerMessage::RoomState(r) => r.channel_id.as_str(),
+        ServerMessage::Privmsg(p) => p.channel_id.as_str(),
+        ServerMessage::UserNotice(u) => u.channel_id.as_str(),
+        _ => return None,
+    };
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
 fn rgb_to_hex(color: RGBColor) -> String {
     format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
 }
 
-fn convert(message: ServerMessage, badges: &BadgeMap) -> Option<ChatEvent> {
+fn convert(
+    message: ServerMessage,
+    badges: &BadgeMap,
+    seventv: &SevenTvEmotes,
+) -> Option<ChatEvent> {
     match message {
-        ServerMessage::Privmsg(p) => Some(ChatEvent::Message(convert_privmsg(p, badges))),
-        ServerMessage::UserNotice(un) => convert_user_notice(un, badges).map(ChatEvent::Message),
+        ServerMessage::Privmsg(p) => Some(ChatEvent::Message(convert_privmsg(p, badges, seventv))),
+        ServerMessage::UserNotice(un) => {
+            convert_user_notice(un, badges, seventv).map(ChatEvent::Message)
+        }
         ServerMessage::ClearMsg(m) => Some(ChatEvent::Delete {
             platform: ChatPlatform::Twitch,
             message_id: m.message_id,
@@ -123,7 +262,7 @@ fn convert(message: ServerMessage, badges: &BadgeMap) -> Option<ChatEvent> {
         // Prediction `badge-info` containing a comma), it wraps the original
         // IRCMessage in `ServerMessage::Generic`. Recover it leniently so
         // raids, watch streaks, and chat aren't silently dropped.
-        other => convert_raw_irc(&IRCMessage::from(other), badges),
+        other => convert_raw_irc(&IRCMessage::from(other), badges, seventv),
     }
 }
 
@@ -159,7 +298,52 @@ fn unique_emotes(emotes: &[Emote]) -> Vec<EmoteRef> {
         .collect()
 }
 
-fn convert_privmsg(p: PrivmsgMessage, badges: &BadgeMap) -> ChatMessage {
+/// Merges native Twitch emotes with matched 7TV emotes (native Twitch emotes
+/// take precedence on code collision) and reports whether the message consists
+/// solely of emotes and whitespace.
+fn resolve_emotes(
+    text: &str,
+    native: &[Emote],
+    seventv: &SevenTvEmotes,
+) -> (Vec<EmoteRef>, bool) {
+    let mut emotes = unique_emotes(native);
+    let mut covered = twitch_emote_byte_ranges(text, native);
+    if !seventv.is_empty() {
+        let existing: HashSet<&str> = emotes.iter().map(|e| e.code.as_str()).collect();
+        let scan = seventv.scan(text, &covered, &existing);
+        emotes.extend(scan.emotes);
+        covered.extend(scan.ranges);
+    }
+    let emote_only = chat_7tv::is_emote_only(text, &covered);
+    (emotes, emote_only)
+}
+
+/// Converts Twitch's character-indexed emote ranges into byte ranges in `text`,
+/// clamping out-of-bounds indices (Twitch sometimes sends ranges past the end
+/// of the text, twitchdev/issues#104).
+fn twitch_emote_byte_ranges(text: &str, emotes: &[Emote]) -> Vec<Range<usize>> {
+    if emotes.is_empty() {
+        return Vec::new();
+    }
+    let mut offsets: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    offsets.push(text.len());
+    let char_len = offsets.len() - 1;
+    emotes
+        .iter()
+        .filter_map(|e| {
+            let start = e.char_range.start.min(char_len);
+            let end = e.char_range.end.min(char_len);
+            (start < end).then(|| offsets[start]..offsets[end])
+        })
+        .collect()
+}
+
+fn convert_privmsg(
+    p: PrivmsgMessage,
+    badges: &BadgeMap,
+    seventv: &SevenTvEmotes,
+) -> ChatMessage {
+    let (emotes, emote_only) = resolve_emotes(&p.message_text, &p.emotes, seventv);
     // Bits arrive as a normal chat message carrying a "bits" tag.
     let kind = match p.bits {
         Some(bits) => MessageKind::Donation {
@@ -171,7 +355,7 @@ fn convert_privmsg(p: PrivmsgMessage, badges: &BadgeMap) -> ChatMessage {
             value: Some(bits as f64),
             currency: None,
         },
-        None if is_emote_only(&p.message_text, &p.emotes) => MessageKind::EmoteOnly,
+        None if emote_only => MessageKind::EmoteOnly,
         None => MessageKind::Text,
     };
 
@@ -188,7 +372,7 @@ fn convert_privmsg(p: PrivmsgMessage, badges: &BadgeMap) -> ChatMessage {
             badge_urls,
             avatar_url: None,
         },
-        emotes: unique_emotes(&p.emotes),
+        emotes,
         text: p.message_text,
         timestamp: timestamp(p.server_timestamp.timestamp_millis()),
         kind,
@@ -252,7 +436,11 @@ fn fallback_notice_info(irc: &IRCMessage, event_id: &str, sender_name: &str) -> 
     }
 }
 
-fn convert_user_notice(un: UserNoticeMessage, badges: &BadgeMap) -> Option<ChatMessage> {
+fn convert_user_notice(
+    un: UserNoticeMessage,
+    badges: &BadgeMap,
+    seventv: &SevenTvEmotes,
+) -> Option<ChatMessage> {
     // Shared Chat notices wrap the original notice under `source-msg-id`.
     let effective_event_id = if un.event_id == "sharedchatnotice" {
         tag(&un.source, "source-msg-id").unwrap_or(un.event_id.as_str())
@@ -328,6 +516,7 @@ fn convert_user_notice(un: UserNoticeMessage, badges: &BadgeMap) -> Option<ChatM
     };
 
     let badge_urls = badges.resolve(&un.badges);
+    let (emotes, _) = resolve_emotes(&text, &un.emotes, seventv);
 
     Some(ChatMessage {
         id: un.message_id,
@@ -341,7 +530,7 @@ fn convert_user_notice(un: UserNoticeMessage, badges: &BadgeMap) -> Option<ChatM
             avatar_url: None,
         },
         // Resub & watch-streak messages can contain emotes, just like normal chat.
-        emotes: unique_emotes(&un.emotes),
+        emotes,
         // Only what the user typed; the system description is in `kind`.
         text,
         timestamp: timestamp(un.server_timestamp.timestamp_millis()),
@@ -408,15 +597,23 @@ fn classify_raw_user_notice(
 /// Lenient fallback parser for `USERNOTICE` / `PRIVMSG` frames that
 /// `twitch-irc` emitted as `ServerMessage::Generic` after a strict-tag parse
 /// error.
-fn convert_raw_irc(irc: &IRCMessage, badges: &BadgeMap) -> Option<ChatEvent> {
+fn convert_raw_irc(
+    irc: &IRCMessage,
+    badges: &BadgeMap,
+    seventv: &SevenTvEmotes,
+) -> Option<ChatEvent> {
     match irc.command.as_str() {
-        "USERNOTICE" => convert_raw_user_notice(irc, badges).map(ChatEvent::Message),
-        "PRIVMSG" => convert_raw_privmsg(irc, badges).map(ChatEvent::Message),
+        "USERNOTICE" => convert_raw_user_notice(irc, badges, seventv).map(ChatEvent::Message),
+        "PRIVMSG" => convert_raw_privmsg(irc, badges, seventv).map(ChatEvent::Message),
         _ => None,
     }
 }
 
-fn convert_raw_user_notice(irc: &IRCMessage, badges: &BadgeMap) -> Option<ChatMessage> {
+fn convert_raw_user_notice(
+    irc: &IRCMessage,
+    badges: &BadgeMap,
+    seventv: &SevenTvEmotes,
+) -> Option<ChatMessage> {
     let raw_event_id = tag(irc, "msg-id")?;
     let event_id = if raw_event_id == "sharedchatnotice" {
         tag(irc, "source-msg-id").unwrap_or(raw_event_id)
@@ -430,7 +627,8 @@ fn convert_raw_user_notice(irc: &IRCMessage, badges: &BadgeMap) -> Option<ChatMe
     let kind = classify_raw_user_notice(irc, event_id, &sender_name, system_message, &text)?;
 
     let (badge_names, badge_urls) = parse_raw_badges(irc, badges);
-    let emotes = parse_raw_emotes(irc, &text);
+    let native_emotes = parse_raw_emotes(irc, &text);
+    let (emotes, _) = resolve_emotes(&text, &native_emotes, seventv);
 
     Some(ChatMessage {
         id: raw_message_id(irc),
@@ -443,14 +641,18 @@ fn convert_raw_user_notice(irc: &IRCMessage, badges: &BadgeMap) -> Option<ChatMe
             badge_urls,
             avatar_url: None,
         },
-        emotes: unique_emotes(&emotes),
+        emotes,
         text,
         timestamp: parse_raw_timestamp(irc),
         kind,
     })
 }
 
-fn convert_raw_privmsg(irc: &IRCMessage, badges: &BadgeMap) -> Option<ChatMessage> {
+fn convert_raw_privmsg(
+    irc: &IRCMessage,
+    badges: &BadgeMap,
+    seventv: &SevenTvEmotes,
+) -> Option<ChatMessage> {
     let raw_text = irc.params.get(1)?;
     let text = raw_text
         .strip_prefix("\u{0001}ACTION ")
@@ -458,7 +660,8 @@ fn convert_raw_privmsg(irc: &IRCMessage, badges: &BadgeMap) -> Option<ChatMessag
         .unwrap_or(raw_text)
         .to_owned();
 
-    let emotes = parse_raw_emotes(irc, &text);
+    let native_emotes = parse_raw_emotes(irc, &text);
+    let (emotes, emote_only) = resolve_emotes(&text, &native_emotes, seventv);
     let bits = tag(irc, "bits").and_then(|v| v.parse::<u64>().ok());
     let kind = match bits {
         Some(bits) => MessageKind::Donation {
@@ -467,7 +670,7 @@ fn convert_raw_privmsg(irc: &IRCMessage, badges: &BadgeMap) -> Option<ChatMessag
             value: Some(bits as f64),
             currency: None,
         },
-        None if is_emote_only(&text, &emotes) => MessageKind::EmoteOnly,
+        None if emote_only => MessageKind::EmoteOnly,
         None => MessageKind::Text,
     };
 
@@ -485,7 +688,7 @@ fn convert_raw_privmsg(irc: &IRCMessage, badges: &BadgeMap) -> Option<ChatMessag
             badge_urls,
             avatar_url: None,
         },
-        emotes: unique_emotes(&emotes),
+        emotes,
         text,
         timestamp: parse_raw_timestamp(irc),
         kind,
@@ -581,27 +784,6 @@ fn parse_raw_emotes(irc: &IRCMessage, message_text: &str) -> Vec<Emote> {
     emotes
 }
 
-/// True if the message consists only of emotes (plus whitespace).
-fn is_emote_only(text: &str, emotes: &[Emote]) -> bool {
-    if emotes.is_empty() {
-        return false;
-    }
-    let mut covered = vec![false; text.chars().count()];
-    for emote in emotes {
-        // Twitch sometimes sends ranges past the end of the text, and
-        // twitch-irc passes them through (twitchdev/issues#104). Clamp
-        // instead of indexing, which would panic and kill the source.
-        let range = emote.char_range.start..emote.char_range.end.min(covered.len());
-        if let Some(span) = covered.get_mut(range) {
-            span.fill(true);
-        }
-    }
-    // Any visible character outside an emote span means it's not emote-only.
-    text.chars()
-        .zip(&covered)
-        .all(|(c, &is_emote)| is_emote || c.is_whitespace())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,7 +794,11 @@ mod tests {
 
     /// Converts and unwraps a `ChatEvent::Message`.
     fn convert_msg(raw: &str) -> ChatMessage {
-        match convert(parse(raw), &BadgeMap::builtin()) {
+        convert_msg_with(raw, &SevenTvEmotes::default())
+    }
+
+    fn convert_msg_with(raw: &str, seventv: &SevenTvEmotes) -> ChatMessage {
+        match convert(parse(raw), &BadgeMap::builtin(), seventv) {
             Some(ChatEvent::Message(m)) => m,
             other => panic!("expected a message, got {other:?}"),
         }
@@ -686,6 +872,7 @@ mod tests {
                 "@login=alazymeme;room-id=;target-msg-id=3c92014f-340a-4dc3-a9c9-e5cf182f4a84;tmi-sent-ts=1594561955611 :tmi.twitch.tv CLEARMSG #pajlada :bye",
             ),
             &BadgeMap::builtin(),
+            &SevenTvEmotes::default(),
         );
         match event {
             Some(ChatEvent::Delete { message_id, .. }) => {
@@ -700,7 +887,7 @@ mod tests {
             // permanent ban
             "@room-id=11148817;target-user-id=148973258;tmi-sent-ts=1594561360331 :tmi.twitch.tv CLEARCHAT #pajlada :fabzeef",
         ] {
-            match convert(parse(raw), &BadgeMap::builtin()) {
+            match convert(parse(raw), &BadgeMap::builtin(), &SevenTvEmotes::default()) {
                 Some(ChatEvent::ClearUser { user_id, .. }) => assert_eq!(user_id, "148973258"),
                 other => panic!("expected ClearUser, got {other:?}"),
             }
@@ -709,6 +896,7 @@ mod tests {
         let clear_all = convert(
             parse("@room-id=40286300;tmi-sent-ts=1594561392337 :tmi.twitch.tv CLEARCHAT #randers"),
             &BadgeMap::builtin(),
+            &SevenTvEmotes::default(),
         );
         assert!(matches!(clear_all, Some(ChatEvent::ClearAll { .. })));
     }
@@ -725,7 +913,14 @@ mod tests {
             "msg-id=subgift;msg-param-community-gift-id=777;",
             1,
         );
-        assert!(convert(parse(&community), &BadgeMap::builtin()).is_none());
+        assert!(
+            convert(
+                parse(&community),
+                &BadgeMap::builtin(),
+                &SevenTvEmotes::default()
+            )
+            .is_none()
+        );
 
         let mystery = convert_msg(
             "@badge-info=;badges=;color=;display-name=Gifter;emotes=;flags=;id=g0;login=gifter;mod=0;msg-id=submysterygift;msg-param-mass-gift-count=5;msg-param-origin-id=abc;msg-param-sender-count=5;msg-param-sub-plan=1000;room-id=123;subscriber=0;system-msg=Gifter\\sis\\sgifting\\s5\\ssubs;tmi-sent-ts=1700000000000;user-id=46;user-type= :tmi.twitch.tv USERNOTICE #somechannel",
@@ -817,7 +1012,9 @@ mod tests {
         let irc = IRCMessage::parse(raw).unwrap();
         assert!(ServerMessage::try_from(irc.clone()).is_err());
 
-        let Some(ChatEvent::Message(out)) = convert_raw_irc(&irc, &BadgeMap::builtin()) else {
+        let Some(ChatEvent::Message(out)) =
+            convert_raw_irc(&irc, &BadgeMap::builtin(), &SevenTvEmotes::default())
+        else {
             panic!("expected recovered raid message");
         };
         assert_eq!(out.id, "raid-1");
@@ -835,7 +1032,9 @@ mod tests {
             "@badges=;color=;display-name=Kim;id=r2;login=kim;msg-id=raid;msg-param-displayName=Kim;msg-param-viewerCount=17;room-id=123;tmi-sent-ts=1700000000000;user-id=99 :tmi.twitch.tv USERNOTICE #somechannel",
         )
         .unwrap();
-        let Some(ChatEvent::Message(out)) = convert_raw_irc(&raid, &BadgeMap::builtin()) else {
+        let Some(ChatEvent::Message(out)) =
+            convert_raw_irc(&raid, &BadgeMap::builtin(), &SevenTvEmotes::default())
+        else {
             panic!("expected raid notice");
         };
         assert!(matches!(
@@ -847,7 +1046,9 @@ mod tests {
             "@badges=subscriber/12;color=;display-name=Viewer42;emotes=25:0-4;id=w2;login=viewer42;msg-id=viewermilestone;msg-param-category=watch-streak;msg-param-value=7;room-id=123;tmi-sent-ts=1700000000000;user-id=47 :tmi.twitch.tv USERNOTICE #somechannel :Kappa nice!",
         )
         .unwrap();
-        let Some(ChatEvent::Message(out)) = convert_raw_irc(&streak, &BadgeMap::builtin()) else {
+        let Some(ChatEvent::Message(out)) =
+            convert_raw_irc(&streak, &BadgeMap::builtin(), &SevenTvEmotes::default())
+        else {
             panic!("expected watch streak notice");
         };
         assert!(matches!(
@@ -875,7 +1076,9 @@ mod tests {
         let irc = IRCMessage::parse(raw).unwrap();
         assert!(ServerMessage::try_from(irc.clone()).is_err());
 
-        let Some(ChatEvent::Message(out)) = convert_raw_irc(&irc, &BadgeMap::builtin()) else {
+        let Some(ChatEvent::Message(out)) =
+            convert_raw_irc(&irc, &BadgeMap::builtin(), &SevenTvEmotes::default())
+        else {
             panic!("expected recovered privmsg");
         };
         assert_eq!(out.author.name, "Eva");
@@ -883,5 +1086,45 @@ mod tests {
         assert!(out.author.badge_urls.contains_key("vip"));
         assert!(out.author.badge_urls.contains_key("predictions"));
         assert_eq!(out.text, "let's go!");
+    }
+
+    #[test]
+    fn seventv_emotes_resolve_with_native_precedence_and_emote_only() {
+        let mut seventv = SevenTvEmotes::default();
+        seventv.insert(
+            "catJAM".into(),
+            chat_7tv::SevenTvEmote {
+                url: "https://cdn.7tv.app/emote/01CAT/2x.webp".into(),
+                zero_width: false,
+            },
+        );
+        seventv.insert(
+            "Kappa".into(),
+            chat_7tv::SevenTvEmote {
+                url: "https://cdn.7tv.app/emote/01FAKEKAPPA/2x.webp".into(),
+                zero_width: false,
+            },
+        );
+
+        // Mixed native Twitch + 7TV emote-only message; native Twitch wins on `Kappa`.
+        let mixed = convert_msg_with(
+            "@badge-info=;badges=;color=;display-name=Cara;emotes=25:0-4;id=s1;mod=0;room-id=123;subscriber=0;tmi-sent-ts=1700000000000;turbo=0;user-id=44;user-type= :cara!cara@cara.tmi.twitch.tv PRIVMSG #somechannel :Kappa catJAM",
+            &seventv,
+        );
+        assert!(matches!(mixed.kind, MessageKind::EmoteOnly));
+        assert_eq!(mixed.emotes.len(), 2);
+        assert_eq!(mixed.emotes[0].code, "Kappa");
+        assert!(mixed.emotes[0].url.starts_with("https://static-cdn.jtvnw.net/"));
+        assert_eq!(mixed.emotes[1].code, "catJAM");
+        assert_eq!(mixed.emotes[1].url, "https://cdn.7tv.app/emote/01CAT/2x.webp");
+
+        // Pure 7TV emote-only message.
+        let pure = convert_msg_with(
+            "@badge-info=;badges=;color=;display-name=Cara;emotes=;id=s2;mod=0;room-id=123;subscriber=0;tmi-sent-ts=1700000000000;turbo=0;user-id=44;user-type= :cara!cara@cara.tmi.twitch.tv PRIVMSG #somechannel :catJAM catJAM",
+            &seventv,
+        );
+        assert!(matches!(pure.kind, MessageKind::EmoteOnly));
+        assert_eq!(pure.emotes.len(), 1);
+        assert_eq!(pure.emotes[0].code, "catJAM");
     }
 }

@@ -1093,6 +1093,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "chat-7tv"
+version = "0.5.4"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chat-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "chat-app"
 version = "0.5.4"
 dependencies = [
@@ -1129,6 +1143,7 @@ name = "chat-engine"
 version = "0.5.4"
 dependencies = [
  "anyhow",
+ "chat-7tv",
  "chat-core",
  "chat-picarto",
  "chat-reactions",
@@ -1274,6 +1289,7 @@ name = "chat-twitch"
 version = "0.5.4"
 dependencies = [
  "anyhow",
+ "chat-7tv",
  "chat-core",
  "jiff 0.2.46",
  "reqwest",
@@ -1304,6 +1320,7 @@ version = "0.5.4"
 dependencies = [
  "anyhow",
  "axum",
+ "chat-7tv",
  "chat-core",
  "futures-util",
  "jiff 0.2.46",

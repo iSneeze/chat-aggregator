@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use chat_7tv::EmoteMap as SevenTvEmotes;
 use crate::emoji::EmojiMap;
 use crate::pb;
 use chat_core::{Author, BoundedIdSet, ChatEvent, ChatMessage, ChatPlatform, MessageKind};
@@ -10,6 +11,7 @@ pub fn convert(
     item: pb::LiveChatMessage,
     dedupe: &mut BoundedIdSet,
     emojis: &EmojiMap,
+    seventv: &SevenTvEmotes,
     member_badges: &HashMap<String, String>,
 ) -> Option<ChatEvent> {
     let snippet = item.snippet?;
@@ -134,9 +136,19 @@ pub fn convert(
         Some(DisplayedContent::TextMessageDetails(_)) | None => (MessageKind::Text, display),
     };
 
-    let found = emojis.find(&text);
+    let mut found = emojis.find(&text);
+    let mut emote_only = found.emote_only;
+    if !seventv.is_empty() {
+        let existing: HashSet<&str> = found.emotes.iter().map(|e| e.code.as_str()).collect();
+        let scan = seventv.scan(&text, &found.ranges, &existing);
+        if !scan.ranges.is_empty() {
+            found.emotes.extend(scan.emotes);
+            found.ranges.extend(scan.ranges);
+            emote_only = chat_7tv::is_emote_only(&text, &found.ranges);
+        }
+    }
     let kind = match kind {
-        MessageKind::Text if found.emote_only => MessageKind::EmoteOnly,
+        MessageKind::Text if emote_only => MessageKind::EmoteOnly,
         other => other,
     };
 
@@ -226,7 +238,21 @@ mod tests {
 
     /// Runs `convert` and unwraps a `ChatEvent::Message`.
     fn convert_msg(item: pb::LiveChatMessage, emojis: &EmojiMap) -> ChatMessage {
-        match convert(item, &mut BoundedIdSet::new(16), emojis, &HashMap::new()) {
+        convert_msg_with(item, emojis, &SevenTvEmotes::default())
+    }
+
+    fn convert_msg_with(
+        item: pb::LiveChatMessage,
+        emojis: &EmojiMap,
+        seventv: &SevenTvEmotes,
+    ) -> ChatMessage {
+        match convert(
+            item,
+            &mut BoundedIdSet::new(16),
+            emojis,
+            seventv,
+            &HashMap::new(),
+        ) {
             Some(ChatEvent::Message(m)) => m,
             other => panic!("expected a message, got {other:?}"),
         }
@@ -250,6 +276,33 @@ mod tests {
 
         let emote_only = convert_msg(text_item("m2", ":yt: :yt:"), &emojis);
         assert!(matches!(emote_only.kind, MessageKind::EmoteOnly));
+    }
+
+    #[test]
+    fn resolves_seventv_emotes_alongside_youtube_emoji() {
+        let emojis = EmojiMap::from_json(
+            r#"{ "version": 1, "entries": [ { "code": ":yt:", "url": "https://yt3.ggpht.com/yt" } ] }"#,
+        )
+        .unwrap();
+        let mut seventv = SevenTvEmotes::default();
+        seventv.insert(
+            "catJAM".into(),
+            chat_7tv::SevenTvEmote {
+                url: "https://cdn.7tv.app/emote/01CAT/2x.webp".into(),
+                zero_width: false,
+            },
+        );
+
+        let mixed = convert_msg_with(text_item("m3", ":yt: catJAM"), &emojis, &seventv);
+        assert!(matches!(mixed.kind, MessageKind::EmoteOnly));
+        assert_eq!(mixed.emotes.len(), 2);
+        assert_eq!(mixed.emotes[0].code, ":yt:");
+        assert_eq!(mixed.emotes[1].code, "catJAM");
+        assert_eq!(mixed.emotes[1].url, "https://cdn.7tv.app/emote/01CAT/2x.webp");
+
+        let pure = convert_msg_with(text_item("m4", "catJAM"), &emojis, &seventv);
+        assert!(matches!(pure.kind, MessageKind::EmoteOnly));
+        assert_eq!(pure.emotes.len(), 1);
     }
 
     #[test]
@@ -343,8 +396,15 @@ mod tests {
     fn tombstone_deletes_already_seen_message() {
         let mut dedupe = BoundedIdSet::new(16);
         let emojis = EmojiMap::default();
+        let seventv = SevenTvEmotes::default();
         let badges = HashMap::new();
-        convert(text_item("m1", "oops"), &mut dedupe, &emojis, &badges);
+        convert(
+            text_item("m1", "oops"),
+            &mut dedupe,
+            &emojis,
+            &seventv,
+            &badges,
+        );
 
         let tombstone = pb::LiveChatMessage {
             id: Some("m1".into()),
@@ -354,7 +414,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        match convert(tombstone, &mut dedupe, &emojis, &badges) {
+        match convert(tombstone, &mut dedupe, &emojis, &seventv, &badges) {
             Some(ChatEvent::Delete { message_id, .. }) => assert_eq!(message_id, "m1"),
             other => panic!("expected Delete, got {other:?}"),
         }
@@ -384,6 +444,7 @@ mod tests {
             item,
             &mut BoundedIdSet::new(16),
             &EmojiMap::default(),
+            &SevenTvEmotes::default(),
             &HashMap::new(),
         ) {
             Some(ChatEvent::ClearUser { user_id, .. }) => assert_eq!(user_id, "UC_TROLL"),
@@ -397,6 +458,7 @@ mod tests {
             "UC1".to_string(),
             "https://yt3.ggpht.com/member-badge=s32".to_string(),
         )]);
+        let seventv = SevenTvEmotes::default();
 
         // Active member gets the learned custom badge URL.
         let mut member_item = text_item("m1", "hello");
@@ -405,6 +467,7 @@ mod tests {
             member_item,
             &mut BoundedIdSet::new(16),
             &EmojiMap::default(),
+            &seventv,
             &badges,
         ) else {
             panic!("expected message");
@@ -420,6 +483,7 @@ mod tests {
             text_item("m2", "hello"),
             &mut BoundedIdSet::new(16),
             &EmojiMap::default(),
+            &seventv,
             &badges,
         ) else {
             panic!("expected message");

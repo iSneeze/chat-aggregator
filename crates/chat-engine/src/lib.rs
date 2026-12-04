@@ -31,6 +31,7 @@ use tracing::{error, info};
 mod actor;
 mod config;
 mod config_file;
+mod emotes;
 mod factory;
 mod profiles;
 mod reactions;
@@ -52,8 +53,9 @@ pub use chat_server::{
 };
 pub use config::{SourceConfig, SourceToken, YouTubeChannel, YouTubeSettings};
 pub use config_file::{
-    AppSettings, Appearance, ConfigFile, DEFAULT_PROFILE, Loaded, OverlaySettings, ProfileFile,
-    ProfileSettings, ServerSettings, Settings, SourceEntry, normalize_profile_name, same_name,
+    AppSettings, Appearance, ConfigFile, DEFAULT_PROFILE, EmoteSettings, Loaded, OverlaySettings,
+    ProfileFile, ProfileSettings, ServerSettings, Settings, SourceEntry, normalize_profile_name,
+    same_name,
 };
 pub use status::{Health, SourceId, SourceState, SourceStatus, Status};
 pub use youtube::{YouTubeAccount, YouTubeAccounts, YouTubeLogin};
@@ -62,6 +64,7 @@ pub use chat_youtube::EmojiMap;
 
 pub use actor::ManualInput;
 use actor::{Actor, Command, Reply, Saving};
+use emotes::EmoteMirror;
 use factory::{Production, SourceFactory};
 use settings::Controls;
 
@@ -295,6 +298,7 @@ pub struct Engine {
 impl Engine {
     pub async fn start(config: EngineConfig) -> anyhow::Result<Self> {
         let youtube = config.settings.youtube.clone();
+        let emotes = config.settings.emotes.clone();
         let emoji_cache = config.emoji_cache_dir.clone();
         let secrets = config.secrets.clone();
         // RPlay test builds: the raw chat capture goes next to
@@ -306,8 +310,8 @@ impl Engine {
             .as_deref()
             .and_then(std::path::Path::parent)
             .map(std::path::Path::to_path_buf);
-        Self::start_with(config, |tips| {
-            let factory = Production::new(youtube, emoji_cache, secrets, tips);
+        Self::start_with(config, |tips, mirror| {
+            let factory = Production::new(youtube, emotes, emoji_cache, secrets, tips, mirror);
             #[cfg(feature = "rplay-capture")]
             let factory = factory.capturing_rplay(rplay_capture);
             factory
@@ -316,14 +320,14 @@ impl Engine {
     }
 
     /// `start` with any source factory; tests use scripted sources.
-    /// `factory` builds it from the tip settings' channel, which only
-    /// exists in here: the tip sources (through the factory) and the
-    /// reactor's amount rules read the same one. An `FnOnce` closure, called
-    /// once: it can move what it captured (`start`'s settings) into the
+    /// `factory` builds it from the tip settings' channel and the 7TV emote
+    /// mirror, which only exist in here: the tip sources (through the factory)
+    /// and the reactor's amount rules read the same one. An `FnOnce` closure,
+    /// called once: it can move what it captured (`start`'s settings) into the
     /// factory instead of copying it.
     async fn start_with<F: SourceFactory>(
         config: EngineConfig,
-        factory: impl FnOnce(watch::Receiver<TipSettings>) -> F,
+        factory: impl FnOnce(watch::Receiver<TipSettings>, Arc<EmoteMirror>) -> F,
     ) -> anyhow::Result<Self> {
         let server = &config.settings.server;
         let overlay = &config.settings.profile.overlay;
@@ -361,7 +365,10 @@ impl Engine {
         // The tip settings: read by the tip sources and the reactor's
         // amount rules, changed by the actor (`Controls`).
         let (tips_tx, tips_rx) = watch::channel(config.settings.profile.tips.clone());
-        let factory = factory(tips_rx.clone());
+        let mirror = Arc::new(EmoteMirror::new(
+            config.settings.emotes.seventv && config.settings.emotes.seventv_mirror_twitch,
+        ));
+        let factory = factory(tips_rx.clone(), Arc::clone(&mirror));
         let (reaction_status_tx, reaction_status_rx) = watch::channel(Default::default());
         let state = ServerState {
             hub: hub.clone(),
@@ -384,6 +391,7 @@ impl Engine {
             origins,
             reactions: reactions_tx,
             tips: tips_tx,
+            mirror,
             themes_dir: config.themes_dir,
         });
 
@@ -852,7 +860,7 @@ mod tests {
                 settings: local(),
                 ..EngineConfig::default()
             },
-            |_| factory.clone(),
+            |_, _| factory.clone(),
         )
         .await
         .unwrap();
@@ -1069,7 +1077,7 @@ mod tests {
                 settings: local(),
                 ..EngineConfig::default()
             },
-            |_| factory.clone(),
+            |_, _| factory.clone(),
         )
         .await
         .unwrap();
@@ -1195,7 +1203,7 @@ mod tests {
                 save_to: Some(path.clone()),
                 ..EngineConfig::default()
             },
-            |_| Arc::new(Scripted::default()),
+            |_, _| Arc::new(Scripted::default()),
         )
         .await
         .unwrap();

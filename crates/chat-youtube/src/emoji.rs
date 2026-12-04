@@ -37,6 +37,8 @@ struct ExportEntry {
 pub(crate) struct EmojiMatch {
     /// Unique emotes in first-occurrence order (same contract as Twitch).
     pub emotes: Vec<EmoteRef>,
+    /// Byte ranges of every matched `:code:` token in `text`.
+    pub ranges: Vec<Range<usize>>,
     /// Text consists only of known emoji tokens and whitespace.
     pub emote_only: bool,
 }
@@ -126,8 +128,11 @@ impl EmojiMap {
             })
             .collect();
 
+        let ranges = tokens.iter().map(|(range, _, _)| range.clone()).collect();
+
         EmojiMatch {
             emotes,
+            ranges,
             emote_only: !tokens.is_empty() && gaps_blank,
         }
     }

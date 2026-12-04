@@ -18,6 +18,7 @@ use chat_server::{ApiOrigins, OverlayConfig};
 use tokio::sync::watch;
 
 use crate::config_file::Settings;
+use crate::emotes::EmoteMirror;
 
 /// The running parts that settings steer, besides the sources (the actor
 /// restarts those itself). The server reads the other ends of these
@@ -35,16 +36,26 @@ pub(crate) struct Controls {
     /// reactor's amount rules (the tip currency) and the tip sources
     /// (through the source factory, see `Engine::start`).
     pub(crate) tips: watch::Sender<TipSettings>,
+    /// Mirrors active Twitch sources' 7TV emotes onto other platforms when
+    /// `emotes.seventv && emotes.seventv_mirror_twitch`.
+    pub(crate) mirror: Arc<EmoteMirror>,
     /// Where theme names in the settings are looked up.
     pub(crate) themes_dir: Option<PathBuf>,
 }
 
+/// Which source-affecting settings changed during [`Controls::apply`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceChanges {
+    pub(crate) youtube: bool,
+    pub(crate) emotes: bool,
+}
+
 impl Controls {
     /// Hands what changed from `old` to `new` to the running parts, and
-    /// leaves everything else alone. The YouTube settings are the actor's
-    /// business (they mean restarting sources): returns whether they
-    /// changed.
-    pub(crate) fn apply(&self, old: &Settings, new: &Settings) -> bool {
+    /// leaves everything else alone. Source-level changes (YouTube and emote
+    /// settings) are the actor's business (they mean restarting sources):
+    /// returns which ones changed.
+    pub(crate) fn apply(&self, old: &Settings, new: &Settings) -> SourceChanges {
         let (was_server, now_server) = (&old.server, &new.server);
         if now_server.history != was_server.history {
             self.hub.set_history(now_server.history);
@@ -89,9 +100,16 @@ impl Controls {
         if now.tips != was.tips {
             self.tips.send_replace(now.tips.clone());
         }
+        // Mirroring applies live to the next message: no source restart needed
+        // unless `seventv` itself switched on or off.
+        self.mirror
+            .set_enabled(new.emotes.seventv && new.emotes.seventv_mirror_twitch);
         // (A new port only applies at the next start: the server keeps its
         // socket until then.)
-        old.youtube != new.youtube
+        SourceChanges {
+            youtube: old.youtube != new.youtube,
+            emotes: old.emotes.seventv != new.emotes.seventv,
+        }
     }
 
     /// Makes connected overlays reload, e.g. after editing a theme's files.
@@ -128,6 +146,7 @@ mod tests {
             origins: Arc::new(ApiOrigins::new([], false)),
             reactions,
             tips,
+            mirror: Arc::new(EmoteMirror::new(false)),
             themes_dir: None,
         };
         let server = Server {
@@ -160,7 +179,7 @@ mod tests {
         capped.server.stagger_max_ms = Stagger::MAX_DELAY_LIMIT.as_millis() as u64;
         let mut over = capped.clone();
         over.server.stagger_max_ms += 1000;
-        assert!(!controls.apply(&capped, &over));
+        assert_eq!(controls.apply(&capped, &over), SourceChanges::default());
         assert!(!changed(&server.overlay));
         assert!(!changed(&server.reload));
 
@@ -180,8 +199,13 @@ mod tests {
             .insert("default".into(), opts.clone());
         new.profile.reactions.paused = true;
         new.profile.tips.currency = "EUR".into();
+        new.emotes.seventv_mirror_twitch = true;
 
-        assert!(!controls.apply(&old, &new), "YouTube unchanged");
+        assert_eq!(
+            controls.apply(&old, &new),
+            SourceChanges::default(),
+            "YouTube and 7TV enabled flag unchanged; mirroring applies live"
+        );
         assert!(changed(&server.overlay));
         assert!(server.overlay.borrow().stagger.is_off());
         assert_eq!(server.overlay.borrow().hide, [Hide::StreamElements]);
@@ -207,10 +231,15 @@ mod tests {
         new.profile.overlay.theme = Some("minimal".into());
         new.profile.overlay.newest = Newest::Top;
         new.youtube.api_key = Some("key".into());
+        new.emotes.seventv = false;
 
-        assert!(
+        assert_eq!(
             controls.apply(&old, &new),
-            "YouTube changes ask the caller to restart"
+            SourceChanges {
+                youtube: true,
+                emotes: true,
+            },
+            "YouTube and emote changes ask the caller to restart"
         );
         assert_eq!(
             server.overlay.borrow().theme,

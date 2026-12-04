@@ -6,6 +6,7 @@ members = ["crates/*"]
 # build. Include it with `-p chat-app` or `--workspace`. New library crates
 # must be added here too.
 default-members = [
+    "crates/chat-7tv",
     "crates/chat-core",
     "crates/chat-engine",
     "crates/chat-picarto",

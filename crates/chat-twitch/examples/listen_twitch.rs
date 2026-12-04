@@ -10,7 +10,14 @@ async fn main() -> anyhow::Result<()> {
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ChatEvent>(256);
 
-    tokio::spawn(TwitchSource { channel }.run(tx, Reporter::detached()));
+    tokio::spawn(
+        TwitchSource {
+            channel,
+            seventv: true,
+            on_seventv: None,
+        }
+        .run(tx, Reporter::detached()),
+    );
 
     while let Some(event) = rx.recv().await {
         let msg = match event {

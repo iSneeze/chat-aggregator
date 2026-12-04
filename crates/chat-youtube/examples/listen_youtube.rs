@@ -65,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
             // A quick look at a chat: learned emoji aren't kept.
             emoji_cache: None,
             learn_emojis: true,
+            seventv: true,
         }
         .run(tx, Reporter::detached()),
     );

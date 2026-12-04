@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
@@ -25,6 +26,8 @@ use chat_youtube::{Auth, EmojiMap, YouTubeSource, YouTubeTarget};
 use tokio::sync::{mpsc, watch};
 
 use crate::config::{SourceConfig, YouTubeSettings};
+use crate::config_file::EmoteSettings;
+use crate::emotes::EmoteMirror;
 
 pub(crate) trait SourceFactory: Send + Sync + 'static {
     type Source: ChatSource + Send + 'static;
@@ -42,6 +45,9 @@ pub(crate) trait SourceFactory: Send + Sync + 'static {
 
     /// New YouTube settings (client, API key, emojis) for future builds.
     fn set_youtube(&self, _settings: YouTubeSettings) {}
+
+    /// New third-party emote settings (e.g. 7TV) for future builds.
+    fn set_emotes(&self, _settings: EmoteSettings) {}
 }
 
 /// Errors not worth retrying automatically: the user has to act. Every
@@ -99,6 +105,8 @@ pub(crate) struct Production {
     // Changed at runtime by `set_youtube`, read by every build. A std Mutex:
     // only ever held for a quick clone, never across an `.await`.
     youtube: std::sync::Mutex<YouTubeSettings>,
+    // Changed at runtime by `set_emotes`, read by Twitch and YouTube builds.
+    emotes: std::sync::Mutex<EmoteSettings>,
     /// Bumped by `forget_login` (lock-free), so an invalidation is never lost
     /// even if a build is loading from the keyring at the same moment.
     login_epoch: AtomicU64,
@@ -114,6 +122,10 @@ pub(crate) struct Production {
     /// receiver, so a change reaches the running ones without a reconnect.
     /// The same channel the reactor's amount rules read (`Engine::start`).
     tips: watch::Receiver<TipSettings>,
+    /// Shared mirror where active Twitch sources publish their loaded 7TV
+    /// emotes so other platforms can use them when `seventv_mirror_twitch` is
+    /// enabled.
+    mirror: Arc<EmoteMirror>,
     /// RPlay test builds: the settings folder, where RPlay sources write
     /// their raw chat capture. `None` without one (headless mode).
     #[cfg(feature = "rplay-capture")]
@@ -123,12 +135,15 @@ pub(crate) struct Production {
 impl Production {
     pub(crate) fn new(
         youtube: YouTubeSettings,
+        emotes: EmoteSettings,
         emoji_cache: Option<PathBuf>,
         secrets: Option<SecretStore>,
         tips: watch::Receiver<TipSettings>,
+        mirror: Arc<EmoteMirror>,
     ) -> Self {
         Self {
             youtube: std::sync::Mutex::new(youtube),
+            emotes: std::sync::Mutex::new(emotes),
             login_epoch: AtomicU64::new(0),
             logins: tokio::sync::Mutex::new(LoginCache {
                 epoch: 0,
@@ -137,6 +152,7 @@ impl Production {
             emoji_cache,
             secrets,
             tips,
+            mirror,
             #[cfg(feature = "rplay-capture")]
             rplay_capture: None,
         }
@@ -151,6 +167,13 @@ impl Production {
 
     fn youtube(&self) -> YouTubeSettings {
         self.youtube
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn emotes(&self) -> EmoteSettings {
+        self.emotes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -233,9 +256,12 @@ impl SourceFactory for Production {
     type Source = SourceSpec;
 
     async fn build(&self, config: &SourceConfig) -> anyhow::Result<SourceSpec> {
+        let seventv = self.emotes().seventv;
         Ok(match config {
             SourceConfig::Twitch { channel } => SourceSpec::Twitch(TwitchSource {
                 channel: chat_twitch::normalize_channel(channel).map_err(SetupError)?,
+                seventv,
+                on_seventv: seventv.then(|| self.mirror.twitch_sink()),
             }),
             SourceConfig::Picarto { channel } => SourceSpec::Picarto(PicartoSource {
                 channel: chat_picarto::normalize_channel(channel).map_err(SetupError)?,
@@ -299,6 +325,7 @@ impl SourceFactory for Production {
                     emojis,
                     emoji_cache: self.emoji_cache.clone(),
                     learn_emojis: settings.learn_emojis,
+                    seventv,
                 })
             }
         })
@@ -318,6 +345,13 @@ impl SourceFactory for Production {
     fn set_youtube(&self, settings: YouTubeSettings) {
         *self
             .youtube
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
+    }
+
+    fn set_emotes(&self, settings: EmoteSettings) {
+        *self
+            .emotes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
     }
@@ -346,9 +380,11 @@ mod tests {
         let factory = |youtube: &YouTubeSettings| {
             Production::new(
                 youtube.clone(),
+                EmoteSettings::default(),
                 None,
                 Some(store.clone()),
                 watch::channel(TipSettings::default()).1,
+                Arc::new(EmoteMirror::new(false)),
             )
         };
         let own = |account: Option<&str>| SourceConfig::YouTube {
@@ -399,9 +435,11 @@ mod tests {
         let store = SecretStore::Dir(dir.clone());
         let factory = Production::new(
             YouTubeSettings::default(),
+            EmoteSettings::default(),
             None,
             Some(store.clone()),
             watch::channel(TipSettings::default()).1,
+            Arc::new(EmoteMirror::new(false)),
         );
         let streamelements = SourceConfig::StreamElements {
             account: "0123456789abcdef01234567".into(),

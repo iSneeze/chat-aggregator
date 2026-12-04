@@ -56,6 +56,7 @@ pub struct ConfigFile {
     pub profile: String,
     pub server: ServerSettings,
     pub youtube: YouTubeSettings,
+    pub emotes: EmoteSettings,
     pub app: AppSettings,
 }
 
@@ -65,7 +66,30 @@ impl Default for ConfigFile {
             profile: DEFAULT_PROFILE.into(),
             server: ServerSettings::default(),
             youtube: YouTubeSettings::default(),
+            emotes: EmoteSettings::default(),
             app: AppSettings::default(),
+        }
+    }
+}
+
+/// Third-party emote settings shared by all profiles (`[emotes]` in
+/// `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EmoteSettings {
+    /// Load 7TV global and channel emotes for Twitch and YouTube (from
+    /// `api.7tv.app`, no login). On by default.
+    pub seventv: bool,
+    /// Mirror active Twitch channels' loaded 7TV emotes onto other platforms
+    /// (YouTube, Picarto, RPlay, tips). Off by default.
+    pub seventv_mirror_twitch: bool,
+}
+
+impl Default for EmoteSettings {
+    fn default() -> Self {
+        Self {
+            seventv: true,
+            seventv_mirror_twitch: false,
         }
     }
 }
@@ -96,6 +120,7 @@ pub struct ProfileFile {
 pub struct Settings {
     pub server: ServerSettings,
     pub youtube: YouTubeSettings,
+    pub emotes: EmoteSettings,
     pub app: AppSettings,
     /// The active profile's settings: they change with the profile.
     pub profile: ProfileSettings,
@@ -361,6 +386,7 @@ impl OldConfigFile {
                 api_origins,
             },
             youtube: self.youtube,
+            emotes: EmoteSettings::default(),
             app: self.app,
         };
         let profile = ProfileFile {
@@ -568,6 +594,7 @@ impl Loaded {
             settings: Settings {
                 server: config.server,
                 youtube: config.youtube,
+                emotes: config.emotes,
                 app: config.app,
                 profile: profile_settings,
             },
@@ -833,6 +860,10 @@ mod tests {
             client_id = "id"
             client_secret = "secret"
 
+            [emotes]
+            seventv = false
+            seventv_mirror_twitch = true
+
             [app]
             appearance = "high-contrast"
             "#,
@@ -842,6 +873,8 @@ mod tests {
         assert_eq!(file.profile, "Indie");
         assert_eq!(file.server.port, 8080);
         assert_eq!(file.youtube.client_id.as_deref(), Some("id"));
+        assert!(!file.emotes.seventv);
+        assert!(file.emotes.seventv_mirror_twitch);
         assert_eq!(file.app.appearance, Appearance::HighContrast);
 
         let profile = ProfileFile::parse(

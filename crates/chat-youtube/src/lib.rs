@@ -23,11 +23,14 @@
 pub use crate::emoji::EmojiMap;
 pub use crate::resolver::{Auth, OwnChannel, own_channel, rest_client};
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Context;
+use chat_7tv::{EmoteMap as SevenTvEmotes, Platform as SevenTvPlatform};
 use chat_core::{Activity, BoundedIdSet, ChatEvent, ChatSource, Reporter};
 use tokio::sync::mpsc;
+use tokio_util::task::AbortOnDropHandle;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Request, Status};
@@ -145,6 +148,8 @@ pub struct YouTubeSource {
     /// Learn custom emoji from YouTube's web chat while reading a
     /// broadcast (see `web_chat`).
     pub learn_emojis: bool,
+    /// Fetch 7TV global and channel emotes from `api.7tv.app` (no login).
+    pub seventv: bool,
 }
 
 impl ChatSource for YouTubeSource {
@@ -222,11 +227,48 @@ impl ChatSource for YouTubeSource {
             };
 
             // Dropped when this broadcast's chat is left, for whatever
-            // reason: that stops its web chat reader and saves its cache.
+            // reason: that stops its web chat reader, saves its cache, and
+            // aborts any in-flight 7TV fetch.
             let reader = self
                 .learn_emojis
                 .then(|| web_chat::Reader::start(http.clone(), stream.video_id.clone()));
             let mut emojis = self.broadcast_emojis(stream.channel_id.as_deref(), reader);
+            let seventv = Arc::new(RwLock::new(SevenTvEmotes::default()));
+            let _seventv_task = self.seventv.then(|| {
+                let channel_id = stream.channel_id.clone();
+                let seventv = Arc::clone(&seventv);
+                AbortOnDropHandle::new(tokio::spawn(async move {
+                    match channel_id {
+                        Some(id) => match chat_7tv::fetch_for_channel(SevenTvPlatform::YouTube, &id)
+                            .await
+                        {
+                            Ok(set) => {
+                                debug!(
+                                    channel_id = id,
+                                    emote_set_id = ?set.emote_set_id,
+                                    count = set.emotes.len(),
+                                    "loaded 7TV emotes for YouTube channel"
+                                );
+                                if let Ok(mut guard) = seventv.write() {
+                                    *guard = set.emotes;
+                                }
+                            }
+                            Err(e) => {
+                                warn!(channel_id = id, "couldn't load 7TV emotes: {e:#}");
+                            }
+                        },
+                        None => match chat_7tv::fetch_global_only().await {
+                            Ok(global) => {
+                                debug!(count = global.len(), "loaded 7TV global emotes");
+                                if let Ok(mut guard) = seventv.write() {
+                                    *guard = global;
+                                }
+                            }
+                            Err(e) => warn!("couldn't load 7TV global emotes: {e:#}"),
+                        },
+                    }
+                }))
+            });
 
             // --- Attach phase: per-broadcast reconnect state ---
             // Reset per outer iteration: a page_token or dedupe set from
@@ -259,6 +301,7 @@ impl ChatSource for YouTubeSource {
                     &mut page_token,
                     &mut dedupe,
                     &mut emojis,
+                    &seventv,
                     &tx,
                     &activity,
                     STALL_TIMEOUT,
@@ -498,6 +541,7 @@ async fn consume_stream(
     page_token: &mut Option<String>,
     dedupe: &mut BoundedIdSet,
     emojis: &mut BroadcastEmojis,
+    seventv: &RwLock<SevenTvEmotes>,
     tx: &mpsc::Sender<ChatEvent>,
     activity: &Reporter,
     stall_after: Duration,
@@ -531,11 +575,17 @@ async fn consume_stream(
             *page_token = Some(token);
         }
         emojis.take_learned();
-        for item in response.items {
-            let Some(event) = convert::convert(item, dedupe, emojis.map(), emojis.member_badges())
-            else {
-                continue;
-            };
+        let events: Vec<ChatEvent> = {
+            let seventv = seventv.read().unwrap_or_else(|e| e.into_inner());
+            response
+                .items
+                .into_iter()
+                .filter_map(|item| {
+                    convert::convert(item, dedupe, emojis.map(), &seventv, emojis.member_badges())
+                })
+                .collect()
+        };
+        for event in events {
             count += 1;
             if tx.send(event).await.is_err() {
                 return Ok((count, StreamEnd::ReceiverGone));
@@ -616,6 +666,7 @@ mod tests {
             .unwrap(),
             emoji_cache: Some(folder.clone()),
             learn_emojis: false,
+            seventv: false,
         };
         let urls = |map: &EmojiMap| -> Vec<String> {
             map.find(":_hype: :_wave: :yt:")
@@ -661,12 +712,14 @@ mod tests {
             BroadcastEmojis::fixed(EmojiMap::default()),
             Reporter::detached(),
         );
+        let seventv = RwLock::new(SevenTvEmotes::default());
         let consume = consume_stream(
             &mut client,
             Request::new(LiveChatMessageListRequest::default()),
             &mut page_token,
             &mut dedupe,
             &mut emojis,
+            &seventv,
             &tx,
             &activity,
             Duration::from_millis(300),

@@ -40,6 +40,7 @@ query($login: String!) {
     imageURL(size: DOUBLE)
   }
   user(login: $login) {
+    id
     broadcastBadges {
       setID
       version
@@ -194,6 +195,12 @@ const BUILTIN_BADGES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Global + channel badge map and numeric broadcaster ID from Twitch GQL.
+pub(crate) struct ChannelMetadata {
+    pub(crate) badges: BadgeMap,
+    pub(crate) user_id: Option<String>,
+}
+
 /// Maps `(set_id, version)` pairs to Twitch CDN image URLs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BadgeMap {
@@ -250,9 +257,10 @@ impl BadgeMap {
         out
     }
 
-    /// Fetches Twitch's global badges and `channel`'s custom badges in one
-    /// unauthenticated GraphQL request, merged on top of [`Self::builtin`].
-    pub(crate) async fn fetch_for_channel(channel: &str) -> anyhow::Result<Self> {
+    /// Fetches Twitch's global badges, `channel`'s custom badges, and its
+    /// numeric broadcaster ID in one unauthenticated GraphQL request, merged
+    /// on top of [`Self::builtin`].
+    pub(crate) async fn fetch_for_channel(channel: &str) -> anyhow::Result<ChannelMetadata> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(8))
@@ -277,24 +285,31 @@ impl BadgeMap {
         Self::parse_gql_response(&body)
     }
 
-    /// Parses a GQL response body into a [`BadgeMap`], starting from
+    /// Parses a GQL response body into [`ChannelMetadata`], starting from
     /// [`Self::builtin`] and applying global then channel badges (so custom
     /// channel subscriber/bits art overrides the global defaults).
-    pub(crate) fn parse_gql_response(body: &str) -> anyhow::Result<Self> {
+    pub(crate) fn parse_gql_response(body: &str) -> anyhow::Result<ChannelMetadata> {
         let parsed: GqlResponse =
             serde_json::from_str(body).context("parsing Twitch badges JSON")?;
         let mut map = Self::builtin();
+        let mut user_id = None;
         if let Some(data) = parsed.data {
             for badge in data.badges.into_iter().flatten() {
                 map.insert_if_valid(badge);
             }
             if let Some(user) = data.user {
+                user_id = user
+                    .id
+                    .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
                 for badge in user.broadcast_badges.into_iter().flatten() {
                     map.insert_if_valid(badge);
                 }
             }
         }
-        Ok(map)
+        Ok(ChannelMetadata {
+            badges: map,
+            user_id,
+        })
     }
 
     fn insert_if_valid(&mut self, badge: GqlBadge) {
@@ -321,6 +336,7 @@ struct GqlData {
 
 #[derive(Deserialize)]
 struct GqlUser {
+    id: Option<String>,
     #[serde(rename = "broadcastBadges")]
     broadcast_badges: Option<Vec<GqlBadge>>,
 }
@@ -367,6 +383,7 @@ mod tests {
                     { "setID": "offsite", "version": "1", "imageURL": "https://evil.example/badge.png" }
                 ],
                 "user": {
+                    "id": "12345678",
                     "broadcastBadges": [
                         { "setID": "subscriber", "version": "12", "imageURL": "https://static-cdn.jtvnw.net/badges/v1/channel-sub-12/2" },
                         { "setID": "bits", "version": "25000", "imageURL": "https://static-cdn.jtvnw.net/badges/v1/channel-bits-25k/2" }
@@ -374,7 +391,9 @@ mod tests {
                 }
             }
         }"#;
-        let map = BadgeMap::parse_gql_response(json).unwrap();
+        let meta = BadgeMap::parse_gql_response(json).unwrap();
+        assert_eq!(meta.user_id.as_deref(), Some("12345678"));
+        let map = meta.badges;
         assert_eq!(
             map.get("subscriber", "12"),
             Some("https://static-cdn.jtvnw.net/badges/v1/channel-sub-12/2")

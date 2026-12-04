@@ -25,6 +25,7 @@ use tracing::{info, warn};
 
 use crate::config::{SourceConfig, YouTubeSettings};
 use crate::config_file::{Settings, SourceEntry};
+use crate::emotes::EmoteMirror;
 use crate::factory::{SourceFactory, is_login_required, needs_attention};
 use crate::settings::Controls;
 use crate::status::{SourceId, SourceState, SourceStatus, Status, label};
@@ -685,19 +686,51 @@ impl<F: SourceFactory> Actor<F> {
         if now.reactions != was.reactions {
             now.reactions.check().map_err(|e| anyhow!(e))?;
         }
-        let youtube_changed = self.controls.apply(&old, &new);
-        if youtube_changed {
+        let changes = self.controls.apply(&old, &new);
+        if changes.youtube {
             self.factory.set_youtube(new.youtube.clone());
+        }
+        if changes.emotes {
+            self.factory.set_emotes(new.emotes.clone());
         }
         // Published (and saved) before the caller gets its answer: whoever
         // awaited the change finds it in `settings()` and in the file.
         self.settings.send_replace(new);
-        if youtube_changed {
+        if changes.youtube {
             info!("YouTube settings changed");
             self.restart_youtube();
         }
+        if changes.emotes {
+            info!("emote settings changed");
+            self.restart_emote_sources(!changes.youtube);
+        }
         self.save().await;
-        Ok(youtube_changed)
+        Ok(changes.youtube)
+    }
+
+    /// Restarts every source that resolves 7TV emotes (Twitch, and YouTube if
+    /// `include_youtube` is true and it wasn't just restarted above).
+    fn restart_emote_sources(&mut self, include_youtube: bool) {
+        let affected: Vec<SourceId> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| {
+                let matches_source = match slot.source {
+                    SlotSource::Configured(SourceConfig::Twitch { .. }) => true,
+                    SlotSource::Configured(SourceConfig::YouTube { .. }) => include_youtube,
+                    _ => false,
+                };
+                matches_source && !slot.is_stopped()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in affected {
+            if let Some(slot) = self.slots.get_mut(&id) {
+                slot.stop();
+                slot.attempt = 0;
+            }
+            self.start(id);
+        }
     }
 
     /// Restarts every YouTube source that is meant to run, with a fresh
@@ -738,6 +771,7 @@ impl<F: SourceFactory> Actor<F> {
 
         let factory = self.factory.clone();
         let hub = self.controls.hub.clone();
+        let mirror = self.controls.mirror.clone();
         let stats = slot.stats.clone();
         let source = slot.source.clone();
         let internal = self.internal_tx.clone();
@@ -757,9 +791,11 @@ impl<F: SourceFactory> Actor<F> {
             let run = async {
                 match &source {
                     SlotSource::Configured(config) => {
-                        run_source(&*factory, config, &hub, &stats, reporter).await
+                        run_source(&*factory, config, &hub, &mirror, &stats, reporter).await
                     }
-                    SlotSource::Manual(input) => run_manual(input, &hub, &stats, reporter).await,
+                    SlotSource::Manual(input) => {
+                        run_manual(input, &hub, &mirror, &stats, reporter).await
+                    }
                 }
             };
             let result = tokio::select! {
@@ -889,6 +925,7 @@ async fn run_source<F: SourceFactory>(
     factory: &F,
     config: &SourceConfig,
     hub: &Hub,
+    mirror: &EmoteMirror,
     stats: &Stats,
     activity: Reporter,
 ) -> anyhow::Result<()> {
@@ -898,8 +935,14 @@ async fn run_source<F: SourceFactory>(
     // instead of silently taking this task down with it. Abort-on-drop, so
     // aborting this task (stop, shutdown) also stops the source.
     let run = AbortOnDropHandle::new(tokio::spawn(source.run(tx, activity)));
+    // Mirror Twitch 7TV emotes onto other real platforms, not onto Twitch
+    // itself (it already resolves its own) or Demo sample messages.
+    let should_mirror = !matches!(config, SourceConfig::Twitch { .. } | SourceConfig::Demo);
     // Ends when the source drops its sender, i.e. when it has finished.
-    while let Some(event) = rx.recv().await {
+    while let Some(mut event) = rx.recv().await {
+        if should_mirror {
+            mirror.enrich(&mut event);
+        }
         stats.record(&event);
         hub.publish(event);
     }
@@ -914,12 +957,14 @@ async fn run_source<F: SourceFactory>(
 async fn run_manual(
     input: &tokio::sync::Mutex<mpsc::Receiver<ChatEvent>>,
     hub: &Hub,
+    mirror: &EmoteMirror,
     stats: &Stats,
     activity: Reporter,
 ) -> anyhow::Result<()> {
     let mut input = input.lock().await;
     activity.set(Activity::Receiving);
-    while let Some(event) = input.recv().await {
+    while let Some(mut event) = input.recv().await {
+        mirror.enrich(&mut event);
         stats.record(&event);
         hub.publish(event);
     }

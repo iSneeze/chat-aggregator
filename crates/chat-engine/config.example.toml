@@ -50,6 +50,15 @@ learn_emojis = true
 # channel_id = "UC…"
 # name = "your channel"
 
+[emotes]
+# Show 7TV global and channel emotes on Twitch and YouTube (fetched from
+# api.7tv.app, no login). false switches that off:
+seventv = true
+# Also use your connected Twitch channel's 7TV emotes on other platforms
+# (YouTube, Picarto, RPlay, tips) — handy when multistreaming without linking
+# those accounts on 7tv.app:
+seventv_mirror_twitch = false
+
 [app]
 # The desktop app's look: "system" (follows light/dark mode), "light",
 # "dark" or "high-contrast". Headless mode ignores this.
