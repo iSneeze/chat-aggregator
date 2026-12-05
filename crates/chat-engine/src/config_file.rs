@@ -74,24 +74,18 @@ impl Default for ConfigFile {
 
 /// Third-party emote settings shared by all profiles (`[emotes]` in
 /// `config.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EmoteSettings {
     /// Load 7TV global and channel emotes for Twitch and YouTube (from
-    /// `api.7tv.app`, no login). On by default.
+    /// `api.7tv.app`, no login). Off by default so the streamer opts in.
     pub seventv: bool,
-    /// Mirror active Twitch channels' loaded 7TV emotes onto other platforms
-    /// (YouTube, Picarto, RPlay, tips). Off by default.
-    pub seventv_mirror_twitch: bool,
-}
-
-impl Default for EmoteSettings {
-    fn default() -> Self {
-        Self {
-            seventv: true,
-            seventv_mirror_twitch: false,
-        }
-    }
+    /// Combine 7TV's global set with all configured Twitch and YouTube
+    /// channel sets (including disabled sources), deduplicated, and apply them
+    /// across every platform (Twitch, YouTube, Picarto, RPlay, tips, and test
+    /// messages). Applies when `seventv` is on. Off by default.
+    #[serde(alias = "seventv_mirror_twitch")]
+    pub seventv_everywhere: bool,
 }
 
 /// A profile's file (`profiles/<name>.toml`): its settings and sources.
@@ -861,8 +855,8 @@ mod tests {
             client_secret = "secret"
 
             [emotes]
-            seventv = false
-            seventv_mirror_twitch = true
+            seventv = true
+            seventv_everywhere = true
 
             [app]
             appearance = "high-contrast"
@@ -873,9 +867,20 @@ mod tests {
         assert_eq!(file.profile, "Indie");
         assert_eq!(file.server.port, 8080);
         assert_eq!(file.youtube.client_id.as_deref(), Some("id"));
-        assert!(!file.emotes.seventv);
-        assert!(file.emotes.seventv_mirror_twitch);
+        assert!(file.emotes.seventv);
+        assert!(file.emotes.seventv_everywhere);
         assert_eq!(file.app.appearance, Appearance::HighContrast);
+
+        // Legacy `seventv_mirror_twitch` key still parses via serde alias.
+        let (legacy_emotes, _) = ConfigFile::parse(
+            r#"
+            [emotes]
+            seventv_mirror_twitch = true
+            "#,
+        )
+        .unwrap();
+        assert!(!legacy_emotes.emotes.seventv);
+        assert!(legacy_emotes.emotes.seventv_everywhere);
 
         let profile = ProfileFile::parse(
             r#"

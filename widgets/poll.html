@@ -102,7 +102,7 @@
     },
     {
       "name": "command", "label": "Command word", "type": "text", "default": "!poll",
-      "help": "What poll commands start with (!poll, !vote …)."
+      "help": "What poll commands start with (!poll, !ask …)."
     },
     {
       "name": "style", "label": "Look", "type": "choice", "default": "theme",
@@ -134,24 +134,20 @@
 }
 </script>
 <style>
-  /* Base defaults — overridden by the active style preset below and, in
-     "theme" mode, by the active chat overlay's --chat-* custom properties. */
+  /* Base defaults (also the "dark" preset). In "theme" mode these are
+     overridden by the active chat overlay's --chat-* custom properties. */
   :root {
     --poll-scale: 1;
-    --poll-bg-color: #141520;
+    --poll-bg-color: #13141f;
     --poll-bg-opacity: 90%;
-    --poll-text: #f4f5fa;
-    --poll-accent: #7c6cff;
+    --poll-text: #f5f6fb;
+    --poll-accent: var(--accent-override, #7c6cff);
     --poll-radius: 14px;
-    --poll-font: "Inter", "Segoe UI", system-ui, sans-serif,
-      "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
+    --poll-font: var(--font-override, "Inter", "Segoe UI", system-ui, sans-serif);
     --poll-shadow: 0 14px 36px rgb(0 0 0 / 0.42), 0 2px 8px rgb(0 0 0 / 0.28);
     --poll-text-shadow: none;
   }
 
-  /* Match active chat theme: read --chat-* tokens from ../theme/overlay.css
-     with safe fallbacks (for Minimal or very transparent themes). Explicit
-     --accent-override / --font-override from widget settings still win. */
   :root[data-style="theme"] {
     --poll-bg-color: var(--chat-bg-color, #141520);
     --poll-bg-opacity: max(var(--chat-bg-opacity, 88%), 76%);
@@ -161,45 +157,25 @@
     --poll-font: var(--font-override, var(--chat-font, "Inter", "Segoe UI", system-ui, sans-serif));
   }
 
-  :root[data-style="dark"] {
-    --poll-bg-color: #13141f;
-    --poll-bg-opacity: 90%;
-    --poll-text: #f5f6fb;
-    --poll-accent: var(--accent-override, #7c6cff);
-    --poll-radius: 14px;
-    --poll-font: var(--font-override, "Inter", "Segoe UI", system-ui, sans-serif);
-  }
-
   :root[data-style="light"] {
     --poll-bg-color: #fbfcfe;
     --poll-bg-opacity: 95%;
     --poll-text: #181a28;
     --poll-accent: var(--accent-override, #5b4bff);
-    --poll-radius: 14px;
-    --poll-font: var(--font-override, "Inter", "Segoe UI", system-ui, sans-serif);
     --poll-shadow: 0 14px 34px rgb(15 18 35 / 0.2), 0 2px 8px rgb(15 18 35 / 0.12);
   }
 
   :root[data-style="minimal"] {
-    --poll-bg-color: transparent;
-    --poll-bg-opacity: 0%;
     --poll-text: #ffffff;
-    --poll-accent: var(--accent-override, #7c6cff);
-    --poll-radius: 0px;
-    --poll-font: var(--font-override, "Inter", "Segoe UI", system-ui, sans-serif);
     --poll-shadow: none;
     /* Crisp dark outline + soft drop shadow, matching the Minimal chat theme */
     --poll-text-shadow:
-      -1px -1px 0 rgb(0 0 0 / 0.88),
-       1px -1px 0 rgb(0 0 0 / 0.88),
-      -1px  1px 0 rgb(0 0 0 / 0.88),
-       1px  1px 0 rgb(0 0 0 / 0.88),
+      -1px -1px 0 rgb(0 0 0 / 0.88),  1px -1px 0 rgb(0 0 0 / 0.88),
+      -1px  1px 0 rgb(0 0 0 / 0.88),  1px  1px 0 rgb(0 0 0 / 0.88),
        0 2px 4px rgb(0 0 0 / 0.65);
   }
 
-  * {
-    box-sizing: border-box;
-  }
+  * { box-sizing: border-box; }
 
   html, body {
     margin: 0;
@@ -227,8 +203,8 @@
   #stage[data-pos="bottom-right"] { align-items: flex-end;   justify-content: flex-end; }
   #stage[data-pos="center"]       { align-items: center;     justify-content: center; }
 
-  /* The poll card. Uses CSS gradients/borders rather than backdrop-filter
-     so it looks identical inside OBS's transparent Browser Source. */
+  /* Poll card: CSS gradients/borders instead of backdrop-filter so it looks
+     identical inside OBS's transparent Browser Source. */
   #card {
     --surface: color-mix(in srgb, var(--poll-bg-color) var(--poll-bg-opacity), transparent);
     --muted: color-mix(in srgb, var(--poll-text) 64%, transparent);
@@ -241,11 +217,7 @@
     width: min(25.5em, calc(100vw - 2 * clamp(16px, 2.4vmin, 36px)));
     border-radius: var(--poll-radius);
     background:
-      linear-gradient(
-        180deg,
-        color-mix(in srgb, var(--poll-text) 6%, transparent) 0%,
-        transparent 38%
-      ),
+      linear-gradient(180deg, color-mix(in srgb, var(--poll-text) 6%, transparent), transparent 38%),
       var(--surface);
     border: 1px solid var(--border);
     box-shadow: var(--poll-shadow);
@@ -265,10 +237,7 @@
     opacity: 1;
     transform: translateY(0) scale(1);
     visibility: visible;
-    transition:
-      opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
-      transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
-      visibility 0s linear 0s;
+    transition-delay: 0s;
   }
 
   /* Countdown progress rail flush across the top edge. */
@@ -278,9 +247,7 @@
     background: color-mix(in srgb, var(--poll-text) 10%, transparent);
     overflow: hidden;
   }
-  #rail.is-hidden {
-    display: none;
-  }
+  #rail.is-hidden { display: none; }
   #rail-fill {
     height: 100%;
     width: 100%;
@@ -288,19 +255,18 @@
     transform-origin: left center;
     transform: scaleX(1);
   }
-  #card.is-urgent #rail-fill {
-    background: #ff5c5c;
-  }
+  #card.is-urgent #rail-fill { background: #ff5c5c; }
 
-  .body {
+  .poll-body {
     padding: 0.95em 1.05em 0.9em;
     display: flex;
     flex-direction: column;
     gap: 0.65em;
   }
 
-  /* Header: status pill + countdown clock */
-  .head {
+  /* Header: status pill + countdown clock (prefixed so overlay.css `.badge`
+     never collides when matching the active chat theme). */
+  .poll-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -311,13 +277,13 @@
     text-transform: uppercase;
   }
 
-  .badge {
+  .poll-pill {
     display: inline-flex;
     align-items: center;
     gap: 0.45em;
     color: var(--poll-accent);
   }
-  .badge__dot {
+  .poll-pill__dot {
     width: 0.56em;
     height: 0.56em;
     border-radius: 50%;
@@ -325,25 +291,15 @@
     box-shadow: 0 0 0.55em currentColor;
     animation: pulse-dot 1.6s ease-in-out infinite;
   }
-  #card.is-closed .badge__dot {
-    animation: none;
-    box-shadow: none;
-    opacity: 0.75;
-  }
+  #card.is-closed .poll-pill__dot { animation: none; box-shadow: none; opacity: 0.75; }
 
   @keyframes pulse-dot {
     0%, 100% { opacity: 1; transform: scale(1); }
     50%      { opacity: 0.45; transform: scale(0.82); }
   }
 
-  #clock {
-    font-variant-numeric: tabular-nums;
-    color: var(--muted);
-    letter-spacing: 0.04em;
-  }
-  #card.is-urgent #clock {
-    color: #ff6b6b;
-  }
+  #clock { font-variant-numeric: tabular-nums; color: var(--muted); letter-spacing: 0.04em; }
+  #card.is-urgent #clock { color: #ff6b6b; }
 
   #question {
     margin: 0;
@@ -362,9 +318,7 @@
     flex-direction: column;
     gap: 0.46em;
   }
-  #card.is-dense #options {
-    gap: 0.34em;
-  }
+  #card.is-dense #options { gap: 0.34em; }
 
   .opt {
     position: relative;
@@ -383,20 +337,14 @@
     position: absolute;
     inset: 0 auto 0 0;
     width: 0%;
-    background: linear-gradient(
-      90deg,
-      var(--fill) 0%,
-      color-mix(in srgb, var(--poll-accent) 34%, transparent) 100%
-    );
+    background: linear-gradient(90deg, var(--fill), color-mix(in srgb, var(--poll-accent) 34%, transparent));
     border-right: 2px solid transparent;
     transition:
       width 340ms cubic-bezier(0.22, 1, 0.36, 1),
       background 240ms ease,
       border-color 240ms ease;
   }
-  .opt.has-votes .opt__fill {
-    border-right-color: color-mix(in srgb, var(--poll-accent) 75%, transparent);
-  }
+  .opt.has-votes .opt__fill { border-right-color: color-mix(in srgb, var(--poll-accent) 75%, transparent); }
 
   .opt__row {
     position: relative;
@@ -406,10 +354,7 @@
     gap: 0.62em;
     padding: 0.5em 0.68em 0.5em 0.52em;
   }
-  #card.is-dense .opt__row {
-    padding: 0.36em 0.62em 0.36em 0.46em;
-    font-size: 0.94em;
-  }
+  #card.is-dense .opt__row { padding: 0.36em 0.62em 0.36em 0.46em; font-size: 0.94em; }
 
   .opt__num {
     flex: none;
@@ -425,16 +370,10 @@
     font-variant-numeric: tabular-nums;
     background: color-mix(in srgb, var(--poll-text) 13%, transparent);
     color: var(--poll-text);
-    transition: background 220ms ease, color 220ms ease;
+    transition: background 220ms ease, box-shadow 220ms ease;
   }
 
-  .opt__label {
-    flex: 1;
-    min-width: 0;
-    font-size: 0.94em;
-    font-weight: 600;
-    overflow-wrap: anywhere;
-  }
+  .opt__label { flex: 1; min-width: 0; font-size: 0.94em; font-weight: 600; overflow-wrap: anywhere; }
 
   .opt__stats {
     flex: none;
@@ -444,54 +383,32 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
-  .opt__pct {
-    font-size: 0.92em;
-    font-weight: 750;
-  }
-  .opt__cnt {
-    font-size: 0.78em;
-    font-weight: 600;
-    color: var(--muted);
-  }
-  #card.no-counts .opt__cnt {
-    display: none;
-  }
+  .opt__pct { font-size: 0.92em; font-weight: 750; }
+  .opt__cnt { font-size: 0.78em; font-weight: 600; color: var(--muted); }
+  #card.no-counts .opt__cnt { display: none; }
 
-  /* Leading option while live */
-  .opt.is-leading {
-    border-color: color-mix(in srgb, var(--poll-accent) 55%, transparent);
+  /* Leading & winning highlights (tinted + ringed so light theme accents like
+     Retro yellow or Neon cyan keep crisp text contrast). */
+  .opt.is-leading { border-color: color-mix(in srgb, var(--poll-accent) 55%, transparent); }
+  .opt.is-leading .opt__num,
+  #card.is-closed .opt.is-winner .opt__num {
+    background: color-mix(in srgb, var(--poll-accent) 28%, var(--poll-bg-color));
+    box-shadow: inset 0 0 0 1.5px var(--poll-accent);
   }
-  .opt.is-leading .opt__num {
-    background: var(--poll-accent);
-    color: #ffffff;
-    text-shadow: 0 1px 2px rgb(0 0 0 / 0.45);
-  }
-
-  /* Closed state: winner stands out, rest step back */
-  #card.is-closed .opt:not(.is-winner) {
-    opacity: 0.54;
-  }
+  #card.is-closed .opt:not(.is-winner) { opacity: 0.54; }
   #card.is-closed .opt.is-winner {
     border-color: var(--poll-accent);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--poll-accent) 45%, transparent),
-                0 4px 16px color-mix(in srgb, var(--poll-accent) 26%, transparent);
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--poll-accent) 45%, transparent),
+      0 4px 16px color-mix(in srgb, var(--poll-accent) 26%, transparent);
   }
   #card.is-closed .opt.is-winner .opt__fill {
-    background: linear-gradient(
-      90deg,
-      var(--fill-strong) 0%,
-      color-mix(in srgb, var(--poll-accent) 54%, transparent) 100%
-    );
+    background: linear-gradient(90deg, var(--fill-strong), color-mix(in srgb, var(--poll-accent) 54%, transparent));
     border-right-color: var(--poll-accent);
-  }
-  #card.is-closed .opt.is-winner .opt__num {
-    background: var(--poll-accent);
-    color: #ffffff;
-    text-shadow: 0 1px 2px rgb(0 0 0 / 0.45);
   }
 
   /* Footer */
-  .foot {
+  .poll-foot {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -501,21 +418,11 @@
     font-size: 0.78em;
     color: var(--muted);
   }
-  #hint {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  #total {
-    flex: none;
-    font-weight: 650;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
+  #hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #total { flex: none; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-  /* Minimal look: reduced to the essentials — question + timer on one line,
-     and crisp outlined option rows with a slim progress bar underneath. */
+  /* Minimal look: question + timer on one line, outlined option rows with a
+     slim progress bar underneath. */
   :root[data-style="minimal"] #card {
     background: transparent;
     border-color: transparent;
@@ -523,11 +430,9 @@
     --muted: rgb(255 255 255 / 0.86);
   }
   :root[data-style="minimal"] #rail,
-  :root[data-style="minimal"] .badge,
-  :root[data-style="minimal"] .foot {
-    display: none;
-  }
-  :root[data-style="minimal"] .body {
+  :root[data-style="minimal"] .poll-pill,
+  :root[data-style="minimal"] .poll-foot { display: none; }
+  :root[data-style="minimal"] .poll-body {
     padding: 0.15em 0.25em;
     display: grid;
     grid-template-columns: 1fr auto;
@@ -535,24 +440,10 @@
     column-gap: 0.9em;
     row-gap: 0.55em;
   }
-  :root[data-style="minimal"] #question {
-    grid-column: 1;
-    grid-row: 1;
-  }
-  :root[data-style="minimal"] .head {
-    grid-column: 2;
-    grid-row: 1;
-    justify-content: flex-end;
-    font-size: 0.82em;
-  }
-  :root[data-style="minimal"] #options {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    gap: 0.58em;
-  }
-  :root[data-style="minimal"] #card.is-dense #options {
-    gap: 0.42em;
-  }
+  :root[data-style="minimal"] #question { grid-column: 1; grid-row: 1; }
+  :root[data-style="minimal"] .poll-head { grid-column: 2; grid-row: 1; justify-content: flex-end; font-size: 0.82em; }
+  :root[data-style="minimal"] #options { grid-column: 1 / -1; grid-row: 2; gap: 0.58em; }
+  :root[data-style="minimal"] #card.is-dense #options { gap: 0.42em; }
   :root[data-style="minimal"] .opt {
     background: transparent;
     border: none;
@@ -579,22 +470,16 @@
     border-right: none;
     background: var(--poll-accent);
     box-shadow: 0 0 6px color-mix(in srgb, var(--poll-accent) 60%, transparent);
-    transition:
-      width 340ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 220ms ease;
+    transition: width 340ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
   }
-  :root[data-style="minimal"] .opt:not(.has-votes) .opt__fill {
-    opacity: 0;
-  }
-  :root[data-style="minimal"] .opt__row {
-    padding: 0 0.05em;
-    gap: 0.5em;
-  }
-  :root[data-style="minimal"] #card.is-dense .opt__row {
-    padding: 0 0.05em;
-  }
-  :root[data-style="minimal"] .opt__num {
+  :root[data-style="minimal"] .opt:not(.has-votes) .opt__fill { opacity: 0; }
+  :root[data-style="minimal"] .opt__row,
+  :root[data-style="minimal"] #card.is-dense .opt__row { padding: 0 0.05em; gap: 0.5em; }
+  :root[data-style="minimal"] .opt__num,
+  :root[data-style="minimal"] .opt.is-leading .opt__num,
+  :root[data-style="minimal"] #card.is-closed .opt.is-winner .opt__num {
     background: transparent;
+    box-shadow: none;
     min-width: 1.15em;
     height: auto;
     padding: 0;
@@ -602,16 +487,7 @@
     color: var(--poll-accent);
     font-size: 0.92em;
   }
-  :root[data-style="minimal"] .opt.is-leading .opt__num,
-  :root[data-style="minimal"] #card.is-closed .opt.is-winner .opt__num {
-    background: transparent;
-    color: var(--poll-accent);
-    text-shadow: var(--poll-text-shadow);
-  }
-  :root[data-style="minimal"] #card.is-closed .opt.is-winner {
-    box-shadow: none;
-    border-color: transparent;
-  }
+  :root[data-style="minimal"] #card.is-closed .opt.is-winner { box-shadow: none; }
   :root[data-style="minimal"] #card.is-closed .opt.is-winner .opt__fill {
     height: 0.36em;
     background: var(--poll-accent);
@@ -635,14 +511,14 @@
 <div id="stage" data-pos="top-right">
   <section id="card" aria-live="polite">
     <div id="rail"><div id="rail-fill"></div></div>
-    <div class="body">
-      <div class="head">
-        <span class="badge"><span class="badge__dot"></span><span id="badge-text">Live poll</span></span>
+    <div class="poll-body">
+      <div class="poll-head">
+        <span class="poll-pill"><span class="poll-pill__dot"></span><span id="badge-text">Live poll</span></span>
         <span id="clock"></span>
       </div>
       <h1 id="question"></h1>
       <ol id="options"></ol>
-      <div class="foot">
+      <div class="poll-foot">
         <span id="hint"></span>
         <span id="total"></span>
       </div>
@@ -655,6 +531,7 @@
 
 // ---------------------------------------------------------------- settings
 
+const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const WIDGET = JSON.parse(document.getElementById("widget").textContent);
 
@@ -688,31 +565,24 @@ const SETTINGS = settingsFrom(WIDGET, params);
 // the same origin, whatever the port. Anywhere else (OBS "Local file" pages
 // come from a made-up `http://absolute`), fall back to the default port.
 const SERVED = location.protocol === "http:" && location.pathname.startsWith("/widgets/");
-
-function defaultWsUrl() {
-  return SERVED ? `ws://${location.host}/api/v1/ws` : "ws://127.0.0.1:7878/api/v1/ws";
-}
-
-/** `#rgb` or `#rrggbb`, else null. The `#` may be left out: in a URL it has
- *  to be written `%23`, which is easy to get wrong by hand. */
-function hexColor(text) {
+const hexColor = (text) => {
   const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(text.trim());
   return m ? `#${m[1]}` : null;
-}
+};
 
 const DEMO = params.get("demo") === "1";
 const CONFIG = {
-  wsUrl: params.get("ws") || defaultWsUrl(),
+  wsUrl: params.get("ws") || (SERVED ? `ws://${location.host}/api/v1/ws` : "ws://127.0.0.1:7878/api/v1/ws"),
   demo: DEMO,
   duration: Math.round(SETTINGS.duration),
   linger: Math.round(SETTINGS.linger),
-  voteMode: SETTINGS.vote_mode, // "number" or "command"
+  voteMode: SETTINGS.vote_mode,
   changeVote: SETTINGS.change_vote,
   subWeight: Math.max(1, Math.round(SETTINGS.sub_weight)),
   showCounts: SETTINGS.show_counts,
-  commands: SETTINGS.commands, // "mods" or "broadcaster"
-  command: SETTINGS.command.trim().toLowerCase() || "!poll",
-  style: SETTINGS.style, // "theme", "dark", "light", "minimal"
+  commands: SETTINGS.commands,
+  command: SETTINGS.command.trim().split(/\s+/)[0].toLowerCase() || "!poll",
+  style: SETTINGS.style,
   accent: hexColor(SETTINGS.accent),
   position: SETTINGS.position,
   scale: SETTINGS.scale / 100,
@@ -731,32 +601,29 @@ root.dataset.style = CONFIG.style;
 root.style.setProperty("--poll-scale", String(CONFIG.scale));
 if (CONFIG.accent) root.style.setProperty("--accent-override", CONFIG.accent);
 
-// In "theme" style, pull the active chat overlay's stylesheet so the poll
-// inherits its --chat-* colours, corner radius and @font-face rules.
+// In "theme" style, prepend the active chat overlay's stylesheet before our
+// inline <style> so we inherit its --chat-* tokens and @font-face rules
+// without theme selectors overriding widget rules of equal specificity.
 if (CONFIG.style === "theme" && SERVED) {
   const link = document.createElement("link");
   link.rel = "stylesheet";
   link.href = "../theme/overlay.css";
-  document.head.appendChild(link);
+  document.head.prepend(link);
 }
 
 /** `system:<family>` (or a bare family name), or `file:<name>` loaded from
  *  the server's `/fonts/` endpoint via the FontFace API. */
 function applyFont(raw) {
   if (!raw) return;
-  const setFamily = (name) => {
-    root.style.setProperty("--font-override", `"${name.replace(/["\\]/g, "\\$&")}"`);
-  };
+  const setFamily = (name) => root.style.setProperty("--font-override", `"${name.replace(/["\\]/g, "\\$&")}"`);
   if (raw.startsWith("file:")) {
     const file = raw.slice(5).trim();
     if (!file || typeof FontFace === "undefined") return;
     const family = `chat-font-${file}`;
     const base = SERVED ? "../fonts/" : "http://127.0.0.1:7878/fonts/";
-    const face = new FontFace(family, `url("${base}${encodeURIComponent(file)}")`);
-    face.load().then((loaded) => {
-      document.fonts.add(loaded);
-      setFamily(family);
-    }).catch(() => {});
+    new FontFace(family, `url("${base}${encodeURIComponent(file)}")`).load()
+      .then((loaded) => { document.fonts.add(loaded); setFamily(family); })
+      .catch(() => {});
     return;
   }
   const family = raw.startsWith("system:") ? raw.slice(7).trim() : raw;
@@ -771,74 +638,84 @@ const MAX_OPTIONS = 8;
 const MAX_QUESTION = 120;
 const MAX_OPTION = 60;
 const MAX_VOTERS = 5000;
+// Invisible separators (including Chatterino/7TV's U+E0000 anti-duplicate char)
+// that `String.prototype.trim()` leaves behind.
+const INVISIBLE = /[\u034F\u200B-\u200D\uFEFF\u{E0000}]/gu;
 
 const graphemes = "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+const cleanText = (text) => text.replace(INVISIBLE, "").trim();
 
 function clip(text, max) {
-  const clean = text.replace(/\s+/g, " ").trim();
+  const clean = text.replace(INVISIBLE, "").replace(/\s+/g, " ").trim();
   const chars = graphemes ? Array.from(graphemes.segment(clean), (g) => g.segment) : Array.from(clean);
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : clean;
 }
+
+const isYesNo = (p) => p.options.length === 2 && /^yes$/i.test(p.options[0]) && /^no$/i.test(p.options[1]);
 
 // Poll shape saved in localStorage:
 //   v         schema version (1)
 //   id        unique id for this poll (rebuilds rows & animations on change)
 //   question  title text
 //   options   array of 2..8 option labels
-//   yesNo     true for shorthand Yes/No polls (enables yes/no/y/n voting)
 //   startedAt Date.now() ms when opened
-//   duration  original duration in ms (0 = untimed, manual close)
+//   duration  timed duration in ms (0 = untimed, manual close)
 //   endsAt    Date.now() ms when voting closes, or null if untimed
 //   closedAt  Date.now() ms when closed, or null while open
-//   votes     map of `${platform}:${author.id}` -> [optionIndex, weight]
+//   votes     null-prototype map of `${platform}:${author.id}` -> [optionIndex, weight]
 let poll = null;
-
-function isValidPoll(p) {
-  if (!p || typeof p !== "object" || p.v !== 1) return false;
-  if (typeof p.id !== "string" || typeof p.question !== "string") return false;
-  if (!Array.isArray(p.options) || p.options.length < 2 || p.options.length > MAX_OPTIONS) return false;
-  if (!p.options.every((o) => typeof o === "string")) return false;
-  if (typeof p.yesNo !== "boolean") return false;
-  if (!Number.isSafeInteger(p.startedAt) || !Number.isSafeInteger(p.duration)) return false;
-  if (p.endsAt !== null && !Number.isSafeInteger(p.endsAt)) return false;
-  if (p.closedAt !== null && !Number.isSafeInteger(p.closedAt)) return false;
-  if (!p.votes || typeof p.votes !== "object") return false;
-  return true;
-}
+let voterCount = 0;
+let saveTimer = 0;
+let savePending = false;
 
 function load() {
   try {
     const p = JSON.parse(localStorage.getItem(KEY));
-    if (!isValidPoll(p)) return null;
-    // Sanitize vote entries in case storage was hand-edited.
-    const cleanVotes = {};
+    const valid = p && typeof p === "object" && p.v === 1
+      && typeof p.id === "string" && typeof p.question === "string"
+      && Array.isArray(p.options) && p.options.length >= 2 && p.options.length <= MAX_OPTIONS
+      && p.options.every((o) => typeof o === "string")
+      && Number.isSafeInteger(p.startedAt) && Number.isSafeInteger(p.duration) && p.duration >= 0
+      && (p.endsAt === null || Number.isSafeInteger(p.endsAt))
+      && (p.closedAt === null || Number.isSafeInteger(p.closedAt))
+      && p.votes && typeof p.votes === "object";
+    if (!valid) return null;
+    const votes = Object.create(null);
+    let count = 0;
     for (const [k, v] of Object.entries(p.votes)) {
+      if (count >= MAX_VOTERS) break;
       if (Array.isArray(v) && Number.isInteger(v[0]) && v[0] >= 0 && v[0] < p.options.length
           && Number.isInteger(v[1]) && v[1] >= 1 && v[1] <= 5) {
-        cleanVotes[k] = [v[0], v[1]];
+        votes[k] = [v[0], v[1]];
+        count++;
       }
     }
-    p.votes = cleanVotes;
-    return p;
+    return {
+      v: 1, id: p.id, question: p.question, options: p.options,
+      startedAt: p.startedAt, duration: p.duration, endsAt: p.endsAt, closedAt: p.closedAt, votes,
+    };
   } catch {
     return null;
   }
 }
 
-function save(p) {
+function flushSave() {
+  clearTimeout(saveTimer);
+  saveTimer = 0;
+  savePending = false;
   if (!CONFIG.keep) return;
   try {
-    if (p === null) localStorage.removeItem(KEY);
-    else localStorage.setItem(KEY, JSON.stringify(p));
+    if (poll === null) localStorage.removeItem(KEY);
+    else localStorage.setItem(KEY, JSON.stringify(poll));
   } catch (err) {
     console.warn("couldn't save the poll:", err);
   }
 }
 
-/** Whether a closed poll has finished lingering and should be hidden. */
-function isExpiredLinger(p, now) {
-  if (!p || p.closedAt === null || CONFIG.linger <= 0) return false;
-  return now >= p.closedAt + CONFIG.linger * 1000;
+function scheduleSave() {
+  if (!CONFIG.keep) return;
+  savePending = true;
+  if (!saveTimer) saveTimer = setTimeout(flushSave, 500);
 }
 
 /** Auto-closes a timed poll whose deadline passed, and clears one whose
@@ -850,15 +727,22 @@ function reconcile(now) {
     poll.closedAt = poll.endsAt;
     changed = true;
   }
-  if (isExpiredLinger(poll, now)) {
+  if (poll.closedAt !== null && CONFIG.linger > 0 && now >= poll.closedAt + CONFIG.linger * 1000) {
     poll = null;
+    voterCount = 0;
     changed = true;
   }
-  if (changed) save(poll);
+  if (changed) flushSave();
   return changed;
 }
 
-function startPoll(question, options, durationSec, yesNo, id) {
+/** Ensures there is a live, open poll after reconciling against `now`. */
+function ensureOpen(now) {
+  if (reconcile(now)) render(true);
+  return poll !== null && poll.closedAt === null;
+}
+
+function startPoll(question, options, durationSec, id) {
   const now = Date.now();
   const durMs = Math.max(0, Math.round(durationSec)) * 1000;
   poll = {
@@ -866,118 +750,124 @@ function startPoll(question, options, durationSec, yesNo, id) {
     id: id || `p-${now}-${Math.random().toString(36).slice(2, 7)}`,
     question: clip(question || "Poll", MAX_QUESTION) || "Poll",
     options: options.slice(0, MAX_OPTIONS).map((o, i) => clip(o, MAX_OPTION) || `Option ${i + 1}`),
-    yesNo: Boolean(yesNo),
     startedAt: now,
     duration: durMs,
     endsAt: durMs > 0 ? now + durMs : null,
     closedAt: null,
-    votes: {},
+    votes: Object.create(null),
   };
-  save(poll);
+  voterCount = 0;
+  flushSave();
   render(true);
 }
 
 function closePoll() {
   const now = Date.now();
-  reconcile(now);
-  if (!poll || poll.closedAt !== null) return;
+  if (!ensureOpen(now)) return;
   poll.closedAt = now;
-  save(poll);
+  flushSave();
   render(true);
 }
 
 function clearPoll() {
   if (!poll) return;
   poll = null;
-  save(null);
+  voterCount = 0;
+  flushSave();
   render(true);
 }
 
 function extendPoll(seconds) {
   const now = Date.now();
-  reconcile(now);
-  if (!poll || poll.closedAt !== null || seconds <= 0) return;
+  if (seconds <= 0 || !ensureOpen(now)) return;
   const addMs = Math.round(seconds) * 1000;
   if (poll.endsAt === null) {
-    // Untimed poll given a timer on the fly: start counting down from now.
     poll.duration = addMs;
     poll.endsAt = now + addMs;
   } else {
     poll.endsAt += addMs;
-    poll.duration = Math.max(poll.duration, poll.endsAt - poll.startedAt);
+    poll.duration += addMs;
   }
-  save(poll);
+  flushSave();
   render(true);
 }
 
 function castVote(voterKey, optionIndex, weight) {
-  const now = Date.now();
-  if (reconcile(now)) render(true);
-  if (!poll || poll.closedAt !== null) return;
+  if (!ensureOpen(Date.now())) return;
   if (optionIndex < 0 || optionIndex >= poll.options.length) return;
   const existing = poll.votes[voterKey];
   if (existing) {
     if (!CONFIG.changeVote || (existing[0] === optionIndex && existing[1] === weight)) return;
-  } else if (Object.keys(poll.votes).length >= MAX_VOTERS) {
-    return;
+  } else {
+    if (voterCount >= MAX_VOTERS) return;
+    voterCount++;
   }
   poll.votes[voterKey] = [optionIndex, weight];
-  save(poll);
-  render(false);
+  scheduleSave();
+  scheduleRender();
 }
 
 function removeVoter(voterKey) {
-  if (!poll || poll.closedAt !== null) return;
-  if (!Object.prototype.hasOwnProperty.call(poll.votes, voterKey)) return;
+  if (!ensureOpen(Date.now()) || !(voterKey in poll.votes)) return;
   delete poll.votes[voterKey];
-  save(poll);
-  render(false);
+  voterCount = Math.max(0, voterCount - 1);
+  scheduleSave();
+  scheduleRender();
 }
 
 function removePlatformVotes(platform) {
-  if (!poll || poll.closedAt !== null) return;
+  if (!ensureOpen(Date.now())) return;
   const prefix = `${platform}:`;
-  let removed = false;
+  let removed = 0;
   for (const key of Object.keys(poll.votes)) {
     if (key.startsWith(prefix)) {
       delete poll.votes[key];
-      removed = true;
+      removed++;
     }
   }
-  if (removed) {
-    save(poll);
-    render(false);
+  if (removed > 0) {
+    voterCount = Math.max(0, voterCount - removed);
+    scheduleSave();
+    scheduleRender();
   }
 }
 
 // ----------------------------------------------------------------- render
 
-const stageEl = document.getElementById("stage");
-const cardEl = document.getElementById("card");
-const railEl = document.getElementById("rail");
-const railFillEl = document.getElementById("rail-fill");
-const badgeTextEl = document.getElementById("badge-text");
-const clockEl = document.getElementById("clock");
-const questionEl = document.getElementById("question");
-const optionsEl = document.getElementById("options");
-const hintEl = document.getElementById("hint");
-const totalEl = document.getElementById("total");
+const stageEl = $("stage");
+const cardEl = $("card");
+const railEl = $("rail");
+const railFillEl = $("rail-fill");
+const badgeTextEl = $("badge-text");
+const clockEl = $("clock");
+const questionEl = $("question");
+const optionsEl = $("options");
+const hintEl = $("hint");
+const totalEl = $("total");
 
 stageEl.dataset.pos = CONFIG.position;
 cardEl.classList.toggle("no-counts", !CONFIG.showCounts);
 
 let renderedPollId = null;
+let renderedClosed = false;
 let rowNodes = [];
 let railAnim = null;
 let tickTimer = 0;
+let renderFrame = 0;
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
 
 function formatClock(totalSeconds) {
   const t = Math.max(0, totalSeconds);
   const h = Math.floor(t / 3600);
   const m = Math.floor(t / 60) % 60;
-  const s = t % 60;
   const two = (n) => String(n).padStart(2, "0");
-  return h > 0 ? `${h}:${two(m)}:${two(s)}` : `${m}:${two(s)}`;
+  return h > 0 ? `${h}:${two(m)}:${two(t % 60)}` : `${m}:${two(t % 60)}`;
 }
 
 function tally(p) {
@@ -987,44 +877,24 @@ function tally(p) {
     counts[entry[0]] += entry[1];
     total += entry[1];
   }
-  let max = 0;
-  for (const c of counts) if (c > max) max = c;
-  return { counts, total, max };
+  const max = Math.max(...counts);
+  const winners = [];
+  if (max > 0) counts.forEach((c, i) => { if (c === max) winners.push(i); });
+  return { counts, total, max, winners };
 }
 
 function rebuildOptions(p) {
   optionsEl.textContent = "";
   rowNodes = p.options.map((label, i) => {
-    const li = document.createElement("li");
-    li.className = "opt";
-
-    const fill = document.createElement("div");
-    fill.className = "opt__fill";
-
-    const row = document.createElement("div");
-    row.className = "opt__row";
-
-    const num = document.createElement("span");
-    num.className = "opt__num";
-    num.textContent = String(i + 1);
-
-    const text = document.createElement("span");
-    text.className = "opt__label";
-    text.textContent = label;
-
-    const stats = document.createElement("span");
-    stats.className = "opt__stats";
-
-    const pct = document.createElement("span");
-    pct.className = "opt__pct";
-    pct.textContent = "0%";
-
-    const cnt = document.createElement("span");
-    cnt.className = "opt__cnt";
-    cnt.textContent = "0";
-
+    const li = el("li", "opt");
+    const fill = el("div", "opt__fill");
+    const row = el("div", "opt__row");
+    const num = el("span", "opt__num", String(i + 1));
+    const stats = el("span", "opt__stats");
+    const pct = el("span", "opt__pct", "0%");
+    const cnt = el("span", "opt__cnt", "0");
     stats.append(pct, cnt);
-    row.append(num, text, stats);
+    row.append(num, el("span", "opt__label", label), stats);
     li.append(fill, row);
     optionsEl.appendChild(li);
     return { li, fill, num, pct, cnt };
@@ -1044,8 +914,7 @@ function syncRail(p, now) {
     return;
   }
   const rem = Math.max(0, p.endsAt - now);
-  const total = Math.max(1, p.duration);
-  const frac = Math.min(1, rem / total);
+  const frac = Math.min(1, rem / Math.max(1, p.duration));
   railFillEl.style.transform = `scaleX(${frac})`;
   if (rem > 0) {
     railAnim = railFillEl.animate(
@@ -1056,66 +925,72 @@ function syncRail(p, now) {
 }
 
 function voteHint(p) {
-  const n = p.options.length;
-  let base;
-  if (CONFIG.voteMode === "command") {
-    base = p.yesNo ? "Vote: !vote 1–2 or !vote y / n" : `Vote: !vote 1–${n}`;
-  } else {
-    base = p.yesNo ? "Vote: 1–2 or yes / no" : `Vote: 1–${n}`;
-  }
-  if (CONFIG.subWeight > 1) base += ` · Subs ×${CONFIG.subWeight}`;
-  return base;
+  const yn = isYesNo(p);
+  const cmd = CONFIG.voteMode === "command";
+  const base = cmd
+    ? (yn ? "Vote: !vote 1–2 or !vote y / n" : `Vote: !vote 1–${p.options.length}`)
+    : (yn ? "Vote: 1–2 or yes / no" : `Vote: 1–${p.options.length}`);
+  return CONFIG.subWeight > 1 ? `${base} · Subs ×${CONFIG.subWeight}` : base;
+}
+
+/** Coalesces rapid vote bursts into one DOM update per animation frame. */
+function scheduleRender() {
+  if (!renderFrame) renderFrame = requestAnimationFrame(() => { renderFrame = 0; render(false); });
 }
 
 /** Updates the DOM and schedules the next clock/close/linger tick.
  *  `structural` is true on poll start/close/extend/clear (re-syncs the rail). */
 function render(structural) {
   clearTimeout(tickTimer);
+  if (renderFrame) { cancelAnimationFrame(renderFrame); renderFrame = 0; }
   const now = Date.now();
-  reconcile(now);
+  const transitioned = reconcile(now);
 
   if (!poll) {
     cardEl.classList.remove("is-visible", "is-closed", "is-urgent");
     renderedPollId = null;
+    renderedClosed = false;
     railAnim?.cancel();
     railAnim = null;
     return;
   }
 
+  const closed = poll.closedAt !== null;
   const isNew = poll.id !== renderedPollId;
   if (isNew) {
     renderedPollId = poll.id;
+    renderedClosed = closed;
     questionEl.textContent = poll.question;
     rebuildOptions(poll);
     cardEl.classList.toggle("is-dense", poll.options.length >= 6);
   }
 
-  const closed = poll.closedAt !== null;
-  const { counts, total, max } = tally(poll);
-  const winners = [];
-  if (max > 0) {
-    counts.forEach((c, i) => {
-      if (c === max) winners.push(i);
-    });
-  }
-
+  const { counts, total, max, winners } = tally(poll);
   const remMs = !closed && poll.endsAt !== null ? Math.max(0, poll.endsAt - now) : 0;
   const remSec = Math.ceil(remMs / 1000);
-  const urgent = !closed && poll.endsAt !== null && remSec > 0 && remSec <= 10;
 
   cardEl.classList.toggle("is-closed", closed);
-  cardEl.classList.toggle("is-urgent", urgent);
+  cardEl.classList.toggle("is-urgent", !closed && poll.endsAt !== null && remSec > 0 && remSec <= 10);
   cardEl.classList.add("is-visible");
 
   if (closed) {
-    if (winners.length === 0) badgeTextEl.textContent = "Poll closed";
-    else if (winners.length === 1) badgeTextEl.textContent = "Winner";
-    else badgeTextEl.textContent = "Tie";
     clockEl.textContent = "Ended";
+    if (winners.length === 0) {
+      badgeTextEl.textContent = "Poll closed";
+      hintEl.textContent = "No votes cast";
+    } else if (winners.length === 1) {
+      badgeTextEl.textContent = "Winner";
+      hintEl.textContent = `Winner: ${poll.options[winners[0]]}`;
+    } else {
+      badgeTextEl.textContent = "Tie";
+      hintEl.textContent = `Tie: ${winners.map((i) => poll.options[i]).join(" · ")}`;
+    }
   } else {
     badgeTextEl.textContent = "Live poll";
     clockEl.textContent = poll.endsAt !== null ? formatClock(remSec) : "Open";
+    hintEl.textContent = voteHint(poll);
   }
+  totalEl.textContent = total === 1 ? "1 vote" : `${total} votes`;
 
   for (let i = 0; i < rowNodes.length; i++) {
     const node = rowNodes[i];
@@ -1132,36 +1007,21 @@ function render(structural) {
     node.li.classList.toggle("is-winner", closed && isTop);
   }
 
-  if (closed) {
-    if (winners.length === 0) {
-      hintEl.textContent = "No votes cast";
-    } else if (winners.length === 1) {
-      hintEl.textContent = `Winner: ${poll.options[winners[0]]}`;
-    } else {
-      hintEl.textContent = `Tie: ${winners.map((i) => poll.options[i]).join(" · ")}`;
-    }
-  } else {
-    hintEl.textContent = voteHint(poll);
-  }
-  totalEl.textContent = total === 1 ? "1 vote" : `${total} votes`;
-
-  if (isNew || structural) {
-    syncRail(poll, now);
-    if (closed && winners.length > 0) {
-      for (const i of winners) {
-        rowNodes[i].li.animate(
-          [{ transform: "scale(1)" }, { transform: "scale(1.022)" }, { transform: "scale(1)" }],
-          { duration: 420, easing: "ease-out" },
-        );
-      }
+  if (isNew || structural || transitioned) syncRail(poll, now);
+  if (closed && !renderedClosed && winners.length > 0) {
+    for (const i of winners) {
+      rowNodes[i].li.animate(
+        [{ transform: "scale(1)" }, { transform: "scale(1.022)" }, { transform: "scale(1)" }],
+        { duration: 420, easing: "ease-out" },
+      );
     }
   }
+  renderedClosed = closed;
 
   // Schedule next wake-up: next second boundary while counting down, or
   // exact linger expiry after closing.
   if (!closed && poll.endsAt !== null) {
-    const into = remMs % 1000;
-    tickTimer = setTimeout(() => render(false), (into || 1000) + 15);
+    tickTimer = setTimeout(() => render(false), ((remMs % 1000) || 1000) + 15);
   } else if (closed && CONFIG.linger > 0) {
     const hideIn = poll.closedAt + CONFIG.linger * 1000 - now;
     if (hideIn > 0) tickTimer = setTimeout(() => render(true), hideIn + 15);
@@ -1184,34 +1044,30 @@ function isSubscriber(author) {
   return badges.includes("subscriber") || badges.includes("founder") || badges.includes("member");
 }
 
-/** Parses an explicit-unit duration like `90s`, `2m`, `1m30s`, `1h`, or `0s`.
- *  Requires at least one unit letter so questions starting with a year
- *  ("2026 GOTY?") aren't mistaken for a timer. Returns null if not a duration. */
-function parseUnitDuration(token) {
-  const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/i.exec(token);
+/** Parses durations like `90s`, `2m`, `1m30s`, `1h`, or `0s` (capped at 1h).
+ *  With `allowBareSeconds = false`, requires a unit letter so questions
+ *  starting with a year ("2026 GOTY?") aren't mistaken for a timer. */
+function parseDuration(token, allowBareSeconds = false) {
+  const clean = token.replace(/\s+/g, "");
+  if (!clean) return null;
+  if (allowBareSeconds && /^\d+$/.test(clean)) return Math.min(Number(clean), 3600);
+  const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/i.exec(clean);
   if (!m || (!m[1] && !m[2] && !m[3])) return null;
-  const sec = Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0);
-  return Math.min(sec, 3600);
-}
-
-/** Parses `!poll add <time>`: accepts `30s`, `2m`, `1m30s`, or a plain number
- *  as seconds. Returns 0 if invalid. */
-function parseAddDuration(text) {
-  const clean = text.replace(/\s+/g, "").toLowerCase();
-  if (!clean) return 0;
-  if (/^\d+$/.test(clean)) return Math.min(Number(clean), 3600);
-  return parseUnitDuration(clean) ?? 0;
+  return Math.min(Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0), 3600);
 }
 
 /** Handles `!poll …` commands from authorised users. Returns true if the
- *  message was a command (handled or not), so it won't also be read as a vote. */
+ *  message was consumed as a command and shouldn't also be read as a vote. */
 function handleCommand(event) {
-  if (typeof event.text !== "string") return false;
-  const trimmed = event.text.trim();
+  const trimmed = cleanText(event.text);
   const firstSpace = trimmed.search(/\s/);
   const head = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
-  if (head !== CONFIG.command) return false;
-  if (!mayCommand(event.author)) return true;
+  if (head !== CONFIG.command || !mayCommand(event.author)) return false;
+
+  // If the command word was configured as `!vote`, don't hijack a mod's vote.
+  if (CONFIG.command === "!vote" && ensureOpen(Date.now()) && parseVote(trimmed, poll) !== null) {
+    return false;
+  }
 
   const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace).trim();
   if (!rest) return true;
@@ -1229,7 +1085,7 @@ function handleCommand(event) {
       return true;
     }
     if (verb === "add" || verb === "extend") {
-      const sec = parseAddDuration(parts.slice(1).join(""));
+      const sec = parseDuration(parts.slice(1).join(""), true) ?? 0;
       if (sec > 0) extendPoll(sec);
       return true;
     }
@@ -1240,7 +1096,7 @@ function handleCommand(event) {
   let spec = rest;
   const sp = rest.search(/\s/);
   if (sp !== -1) {
-    const maybeDur = parseUnitDuration(rest.slice(0, sp));
+    const maybeDur = parseDuration(rest.slice(0, sp));
     if (maybeDur !== null) {
       durationSec = maybeDur;
       spec = rest.slice(sp).trim();
@@ -1248,50 +1104,36 @@ function handleCommand(event) {
   }
   if (!spec) return true;
 
+  const pollId = event.id ? `${event.platform}:${event.id}` : null;
   const segments = spec.split("|").map((s) => s.trim());
   if (segments.length === 1) {
-    // Shorthand Yes/No poll: `!poll Fight the boss now?`
-    startPoll(segments[0], ["Yes", "No"], durationSec, true, `${event.platform}:${event.id}`);
+    startPoll(segments[0], ["Yes", "No"], durationSec, pollId);
     return true;
   }
 
-  const question = segments[0] || "Poll";
   const options = segments.slice(1).filter(Boolean).slice(0, MAX_OPTIONS);
-  if (options.length >= 2) {
-    startPoll(question, options, durationSec, false, `${event.platform}:${event.id}`);
-  }
+  if (options.length >= 2) startPoll(segments[0] || "Poll", options, durationSec, pollId);
   return true;
 }
 
 /** Matches a chat message to a 0-based option index, or null if not a vote. */
 function parseVote(text, activePoll) {
-  if (typeof text !== "string") return null;
-  const trimmed = text.trim();
+  const trimmed = cleanText(text);
   if (!trimmed || trimmed.length > 32) return null;
-  const n = activePoll.options.length;
-
-  const matchArg = (arg) => {
-    const numMatch = /^[#!]?([1-8])[.!)]*$/.exec(arg);
-    if (numMatch) {
-      const idx = Number(numMatch[1]);
-      return idx >= 1 && idx <= n ? idx - 1 : null;
-    }
-    if (activePoll.yesNo) {
-      const yn = /^(yes|y|no|n)[.!]*$/i.exec(arg);
-      if (yn) {
-        const w = yn[1].toLowerCase();
-        return w === "yes" || w === "y" ? 0 : 1;
-      }
-    }
-    return null;
-  };
-
-  // `!vote <choice>` works in both number and command modes.
   const cmdMatch = /^!vote\s+(.+)$/i.exec(trimmed);
-  if (cmdMatch) return matchArg(cmdMatch[1].trim());
+  if (!cmdMatch && CONFIG.voteMode === "command") return null;
+  const arg = cmdMatch ? cmdMatch[1].trim() : trimmed;
 
-  if (CONFIG.voteMode === "command") return null;
-  return matchArg(trimmed);
+  const numMatch = /^[#!]?([1-8])[.!)]*$/.exec(arg);
+  if (numMatch) {
+    const idx = Number(numMatch[1]);
+    return idx <= activePoll.options.length ? idx - 1 : null;
+  }
+  if (isYesNo(activePoll)) {
+    const yn = /^(yes|y|no|n)[.!]*$/i.exec(arg);
+    if (yn) return yn[1][0].toLowerCase() === "y" ? 0 : 1;
+  }
+  return null;
 }
 
 function onChatEvent(event) {
@@ -1302,28 +1144,21 @@ function onChatEvent(event) {
   if (event.type === "clear_all" && typeof event.platform === "string") {
     return removePlatformVotes(event.platform);
   }
-  if (event.type !== "message" || !event.kind || typeof event.text !== "string") return;
-
-  // Poll commands come from normal text messages.
-  if (event.kind.type === "text" && handleCommand(event)) return;
-
-  // Ignore non-text events (no paid votes, subs, raids, etc.).
-  if (event.kind.type !== "text") return;
+  if (event.type !== "message" || event.kind?.type !== "text" || typeof event.text !== "string") return;
+  if (handleCommand(event)) return;
   if (!poll || poll.closedAt !== null) return;
 
   const choice = parseVote(event.text, poll);
   if (choice === null) return;
-
   const authorId = event.author?.id || event.author?.name || "";
   if (!authorId) return;
-  const voterKey = `${event.platform}:${authorId}`;
   const weight = CONFIG.subWeight > 1 && isSubscriber(event.author) ? CONFIG.subWeight : 1;
-  castVote(voterKey, choice, weight);
+  castVote(`${event.platform}:${authorId}`, choice, weight);
 }
 
 // -------------------------------------------------------------- websocket
 
-const statusEl = document.getElementById("status");
+const statusEl = $("status");
 let statusTimer = 0;
 function setStatus(text, ms = 4000) {
   statusEl.textContent = text;
@@ -1341,17 +1176,10 @@ function connect() {
   } catch {
     return setStatus(`💬 not a WebSocket address: ${CONFIG.wsUrl}`);
   }
-  ws.onopen = () => {
-    retryMs = 1000;
-    connected = true;
-    setStatus("💬 connected to chat");
-  };
+  ws.onopen = () => { retryMs = 1000; connected = true; setStatus("💬 connected to chat"); };
   ws.onmessage = (frame) => {
-    try {
-      onChatEvent(JSON.parse(frame.data));
-    } catch (err) {
-      console.warn("ignored an event:", err);
-    }
+    try { onChatEvent(JSON.parse(frame.data)); }
+    catch (err) { console.warn("ignored an event:", err); }
   };
   ws.onclose = () => {
     if (connected !== false) setStatus("💬 waiting for chat… (is the JSON API switched on?)");
@@ -1365,33 +1193,26 @@ function connect() {
 
 let demoId = 0;
 const DEMO_PLATFORMS = ["twitch", "youtube", "picarto", "rplay"];
+const pick = (list) => list[Math.floor(Math.random() * list.length)];
 
 function demoMessage(platform, authorId, text, badges = []) {
   onChatEvent({
-    type: "message",
-    id: `demo-${demoId++}`,
-    platform,
+    type: "message", id: `demo-${demoId++}`, platform,
     author: { id: authorId, name: authorId, badges },
-    text,
-    emotes: [],
-    kind: { type: "text" },
+    text, emotes: [], kind: { type: "text" },
   });
 }
-
 const asBroadcaster = (what) => demoMessage("twitch", "host-1", `${CONFIG.command} ${what}`, ["broadcaster"]);
 
 function demoRandomVote() {
   if (!poll || poll.closedAt !== null) return;
-  const platform = DEMO_PLATFORMS[Math.floor(Math.random() * DEMO_PLATFORMS.length)];
-  const viewer = `viewer-${Math.floor(Math.random() * 400)}`;
-  const isSub = Math.random() < 0.25;
   const choice = Math.floor(Math.random() * poll.options.length) + 1;
-  let text = CONFIG.voteMode === "command" ? `!vote ${choice}` : String(choice);
-  if (poll.yesNo && Math.random() < 0.5) {
-    const word = choice === 1 ? (Math.random() < 0.5 ? "yes" : "y") : (Math.random() < 0.5 ? "no" : "n");
-    text = CONFIG.voteMode === "command" ? `!vote ${word}` : word;
-  }
-  demoMessage(platform, viewer, text, isSub ? ["subscriber"] : []);
+  const token = isYesNo(poll) && Math.random() < 0.5
+    ? pick(choice === 1 ? ["yes", "y"] : ["no", "n"])
+    : String(choice);
+  const text = CONFIG.voteMode === "command" ? `!vote ${token}` : token;
+  demoMessage(pick(DEMO_PLATFORMS), `viewer-${Math.floor(Math.random() * 400)}`, text,
+    Math.random() < 0.25 ? ["subscriber"] : []);
 }
 
 const KEYS = {
@@ -1405,23 +1226,29 @@ const KEYS = {
   c: () => asBroadcaster("close"),
   x: () => asBroadcaster("clear"),
 };
-
 if (CONFIG.demo) {
-  window.addEventListener("keydown", (e) => {
-    if (!e.repeat) KEYS[e.key.toLowerCase()]?.();
-  });
+  window.addEventListener("keydown", (e) => { if (!e.repeat) KEYS[e.key.toLowerCase()]?.(); });
 }
 
 // ------------------------------------------------------------------- start
 
 window.addEventListener("storage", (e) => {
   if (!CONFIG.keep || e.key !== KEY) return;
-  poll = load();
-  render(true);
+  clearTimeout(saveTimer);
+  saveTimer = 0;
+  savePending = false;
+  const next = load();
+  const structural = !next || !poll || next.id !== poll.id
+    || next.endsAt !== poll.endsAt || next.closedAt !== poll.closedAt;
+  poll = next;
+  voterCount = poll ? Object.keys(poll.votes).length : 0;
+  render(structural);
 });
 
+window.addEventListener("pagehide", () => { if (savePending) flushSave(); });
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) render(true);
+  if (document.hidden) { if (savePending) flushSave(); }
+  else render(true);
 });
 
 if (CONFIG.demo) {
@@ -1429,7 +1256,10 @@ if (CONFIG.demo) {
   KEYS.b();
   setStatus("Demo: 1/2/3 start · V/B vote · + extend · C close · X clear", 7000);
 } else {
-  if (CONFIG.keep) poll = load();
+  if (CONFIG.keep) {
+    poll = load();
+    voterCount = poll ? Object.keys(poll.votes).length : 0;
+  }
   render(true);
   connect();
 }

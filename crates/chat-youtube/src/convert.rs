@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use chat_7tv::EmoteMap as SevenTvEmotes;
 use crate::emoji::EmojiMap;
 use crate::pb;
+use chat_7tv::EmoteMap as SevenTvEmotes;
 use chat_core::{Author, BoundedIdSet, ChatEvent, ChatMessage, ChatPlatform, MessageKind};
 use pb::live_chat_message_snippet::DisplayedContent;
 use pb::live_chat_message_snippet::type_wrapper::Type;
@@ -298,7 +298,10 @@ mod tests {
         assert_eq!(mixed.emotes.len(), 2);
         assert_eq!(mixed.emotes[0].code, ":yt:");
         assert_eq!(mixed.emotes[1].code, "catJAM");
-        assert_eq!(mixed.emotes[1].url, "https://cdn.7tv.app/emote/01CAT/2x.webp");
+        assert_eq!(
+            mixed.emotes[1].url,
+            "https://cdn.7tv.app/emote/01CAT/2x.webp"
+        );
 
         let pure = convert_msg_with(text_item("m4", "catJAM"), &emojis, &seventv);
         assert!(matches!(pure.kind, MessageKind::EmoteOnly));

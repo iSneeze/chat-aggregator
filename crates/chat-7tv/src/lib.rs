@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -64,6 +65,9 @@ pub struct SevenTvEmote {
     /// True if 7TV marks this emote as a zero-width overlay emote.
     pub zero_width: bool,
 }
+
+/// Callback invoked whenever a chat source loads its 7TV emote map.
+pub type SevenTvSink = Arc<dyn Fn(EmoteMap) + Send + Sync>;
 
 /// Case-sensitive emote code → 7TV emote metadata.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -115,10 +119,18 @@ impl EmoteMap {
         EmoteMap { by_code }
     }
 
+    /// Counts entries in `self` that are not identical to `base` (e.g. custom
+    /// channel emotes added on top of, or overriding, 7TV's global set).
+    pub fn count_diff(&self, base: &EmoteMap) -> usize {
+        self.by_code
+            .iter()
+            .filter(|(code, emote)| base.by_code.get(code.as_str()) != Some(*emote))
+            .count()
+    }
+
     /// Parses a `GET /v3/emote-sets/{id}` JSON response.
     pub fn parse_emote_set_json(body: &str) -> anyhow::Result<Self> {
-        let set: ApiEmoteSet =
-            serde_json::from_str(body).context("parsing 7TV emote set JSON")?;
+        let set: ApiEmoteSet = serde_json::from_str(body).context("parsing 7TV emote set JSON")?;
         Ok(Self::from_api_set(set))
     }
 
@@ -242,9 +254,7 @@ fn existing_emote_ranges(text: &str, emotes: &[EmoteRef]) -> Vec<Range<usize>> {
         let matched = emotes
             .iter()
             .filter(|e| !e.code.is_empty() && rest.starts_with(e.code.as_str()))
-            .filter(|e| {
-                is_token_code(&e.code) || is_whole_word(text, i, i + e.code.len())
-            })
+            .filter(|e| is_token_code(&e.code) || is_whole_word(text, i, i + e.code.len()))
             .max_by_key(|e| e.code.len());
         if let Some(emote) = matched {
             let end = i + emote.code.len();
@@ -459,7 +469,9 @@ fn build_cdn_url(host: &ApiHost) -> Option<String> {
     };
     if !https_base.starts_with(ALLOWED_CDN_PREFIX)
         || https_base.contains("..")
-        || https_base.chars().any(|c| c.is_whitespace() || c.is_control())
+        || https_base
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
     {
         return None;
     }

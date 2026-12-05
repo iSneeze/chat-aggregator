@@ -52,12 +52,13 @@ learn_emojis = true
 
 [emotes]
 # Show 7TV global and channel emotes on Twitch and YouTube (fetched from
-# api.7tv.app, no login). false switches that off:
-seventv = true
-# Also use your connected Twitch channel's 7TV emotes on other platforms
-# (YouTube, Picarto, RPlay, tips) — handy when multistreaming without linking
-# those accounts on 7tv.app:
-seventv_mirror_twitch = false
+# api.7tv.app, no login). Off by default; set to true to opt in:
+seventv = false
+# Combine 7TV global emotes and all configured Twitch/YouTube channel sets
+# (including disabled sources) into one deduplicated pool used across every
+# platform (Twitch, YouTube, Picarto, RPlay, tips, and test messages;
+# requires seventv = true):
+seventv_everywhere = false
 
 [app]
 # The desktop app's look: "system" (follows light/dark mode), "light",

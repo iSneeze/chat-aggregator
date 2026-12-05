@@ -50,6 +50,14 @@ query($login: String!) {
 }
 "#;
 
+const USER_ID_QUERY: &str = r#"
+query($login: String!) {
+  user(login: $login) {
+    id
+  }
+}
+"#;
+
 /// Core global Twitch badge icons (`static-cdn.jtvnw.net`, 2x / 36x36).
 /// Used immediately on connect and as a fallback if the GQL fetch fails.
 const BUILTIN_BADGES: &[(&str, &str, &str)] = &[
@@ -285,6 +293,45 @@ impl BadgeMap {
         Self::parse_gql_response(&body)
     }
 
+    /// Looks up just a channel's numeric Twitch broadcaster ID via Twitch's
+    /// public web GraphQL endpoint (used to fetch 7TV emotes for a configured
+    /// but disabled Twitch source without loading badges or opening IRC).
+    pub(crate) async fn fetch_user_id(channel: &str) -> anyhow::Result<Option<String>> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(8))
+            .build()
+            .context("building HTTP client for Twitch user lookup")?;
+        let resp = client
+            .post(GQL_URL)
+            .header("Client-ID", TWITCH_WEB_CLIENT_ID)
+            .json(&json!({
+                "query": USER_ID_QUERY,
+                "variables": { "login": channel },
+            }))
+            .send()
+            .await
+            .context("requesting Twitch user id")?
+            .error_for_status()
+            .context("Twitch user lookup endpoint returned an error")?;
+        let body = resp
+            .text()
+            .await
+            .context("reading Twitch user lookup response")?;
+        Self::parse_user_id_response(&body)
+    }
+
+    /// Parses a GQL user-id lookup response, accepting only numeric IDs.
+    pub(crate) fn parse_user_id_response(body: &str) -> anyhow::Result<Option<String>> {
+        let parsed: GqlResponse =
+            serde_json::from_str(body).context("parsing Twitch user lookup JSON")?;
+        Ok(parsed
+            .data
+            .and_then(|d| d.user)
+            .and_then(|u| u.id)
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())))
+    }
+
     /// Parses a GQL response body into [`ChannelMetadata`], starting from
     /// [`Self::builtin`] and applying global then channel badges (so custom
     /// channel subscriber/bits art overrides the global defaults).
@@ -404,5 +451,21 @@ mod tests {
         );
         assert_eq!(map.get("evil", "1"), None);
         assert_eq!(map.get("offsite", "1"), None);
+    }
+
+    #[test]
+    fn parses_user_id_lookup_and_rejects_non_numeric_ids() {
+        assert_eq!(
+            BadgeMap::parse_user_id_response(r#"{"data":{"user":{"id":"12345678"}}}"#).unwrap(),
+            Some("12345678".into())
+        );
+        assert_eq!(
+            BadgeMap::parse_user_id_response(r#"{"data":{"user":null}}"#).unwrap(),
+            None
+        );
+        assert_eq!(
+            BadgeMap::parse_user_id_response(r#"{"data":{"user":{"id":"not-digits"}}}"#).unwrap(),
+            None
+        );
     }
 }

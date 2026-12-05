@@ -27,6 +27,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Context;
+pub use chat_7tv::SevenTvSink;
 use chat_7tv::{EmoteMap as SevenTvEmotes, Platform as SevenTvPlatform};
 use chat_core::{Activity, BoundedIdSet, ChatEvent, ChatSource, Reporter};
 use tokio::sync::mpsc;
@@ -150,6 +151,10 @@ pub struct YouTubeSource {
     pub learn_emojis: bool,
     /// Fetch 7TV global and channel emotes from `api.7tv.app` (no login).
     pub seventv: bool,
+    /// Optional sink notified with this broadcast's loaded 7TV emotes (used by
+    /// the engine so test messages and future features can see active YouTube
+    /// 7TV sets).
+    pub on_seventv: Option<SevenTvSink>,
 }
 
 impl ChatSource for YouTubeSource {
@@ -237,31 +242,38 @@ impl ChatSource for YouTubeSource {
             let _seventv_task = self.seventv.then(|| {
                 let channel_id = stream.channel_id.clone();
                 let seventv = Arc::clone(&seventv);
+                let on_seventv = self.on_seventv.clone();
                 AbortOnDropHandle::new(tokio::spawn(async move {
                     match channel_id {
-                        Some(id) => match chat_7tv::fetch_for_channel(SevenTvPlatform::YouTube, &id)
-                            .await
-                        {
-                            Ok(set) => {
-                                debug!(
-                                    channel_id = id,
-                                    emote_set_id = ?set.emote_set_id,
-                                    count = set.emotes.len(),
-                                    "loaded 7TV emotes for YouTube channel"
-                                );
-                                if let Ok(mut guard) = seventv.write() {
-                                    *guard = set.emotes;
+                        Some(id) => {
+                            match chat_7tv::fetch_for_channel(SevenTvPlatform::YouTube, &id).await {
+                                Ok(set) => {
+                                    debug!(
+                                        channel_id = id,
+                                        emote_set_id = ?set.emote_set_id,
+                                        count = set.emotes.len(),
+                                        "loaded 7TV emotes for YouTube channel"
+                                    );
+                                    if let Ok(mut guard) = seventv.write() {
+                                        *guard = set.emotes.clone();
+                                    }
+                                    if let Some(sink) = on_seventv {
+                                        sink(set.emotes);
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(channel_id = id, "couldn't load 7TV emotes: {e:#}");
                                 }
                             }
-                            Err(e) => {
-                                warn!(channel_id = id, "couldn't load 7TV emotes: {e:#}");
-                            }
-                        },
+                        }
                         None => match chat_7tv::fetch_global_only().await {
                             Ok(global) => {
                                 debug!(count = global.len(), "loaded 7TV global emotes");
                                 if let Ok(mut guard) = seventv.write() {
-                                    *guard = global;
+                                    *guard = global.clone();
+                                }
+                                if let Some(sink) = on_seventv {
+                                    sink(global);
                                 }
                             }
                             Err(e) => warn!("couldn't load 7TV global emotes: {e:#}"),
@@ -667,6 +679,7 @@ mod tests {
             emoji_cache: Some(folder.clone()),
             learn_emojis: false,
             seventv: false,
+            on_seventv: None,
         };
         let urls = |map: &EmojiMap| -> Vec<String> {
             map.find(":_hype: :_wave: :yt:")

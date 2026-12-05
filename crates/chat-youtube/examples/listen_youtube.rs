@@ -66,6 +66,7 @@ async fn main() -> anyhow::Result<()> {
             emoji_cache: None,
             learn_emojis: true,
             seventv: true,
+            on_seventv: None,
         }
         .run(tx, Reporter::detached()),
     );

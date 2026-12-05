@@ -57,14 +57,16 @@ pub use config_file::{
     ProfileFile, ProfileSettings, ServerSettings, Settings, SourceEntry, normalize_profile_name,
     same_name,
 };
-pub use status::{Health, SourceId, SourceState, SourceStatus, Status};
+pub use status::{
+    Health, SevenTvChannelStatus, SevenTvStatus, SourceId, SourceState, SourceStatus, Status,
+};
 pub use youtube::{YouTubeAccount, YouTubeAccounts, YouTubeLogin};
 // For checking a custom emoji export before using it (the app's import).
 pub use chat_youtube::EmojiMap;
 
 pub use actor::ManualInput;
 use actor::{Actor, Command, Reply, Saving};
-use emotes::EmoteMirror;
+use emotes::EmoteRegistry;
 use factory::{Production, SourceFactory};
 use settings::Controls;
 
@@ -310,8 +312,9 @@ impl Engine {
             .as_deref()
             .and_then(std::path::Path::parent)
             .map(std::path::Path::to_path_buf);
-        Self::start_with(config, |tips, mirror| {
-            let factory = Production::new(youtube, emotes, emoji_cache, secrets, tips, mirror);
+        Self::start_with(config, |tips, emote_registry| {
+            let factory =
+                Production::new(youtube, emotes, emoji_cache, secrets, tips, emote_registry);
             #[cfg(feature = "rplay-capture")]
             let factory = factory.capturing_rplay(rplay_capture);
             factory
@@ -321,13 +324,13 @@ impl Engine {
 
     /// `start` with any source factory; tests use scripted sources.
     /// `factory` builds it from the tip settings' channel and the 7TV emote
-    /// mirror, which only exist in here: the tip sources (through the factory)
-    /// and the reactor's amount rules read the same one. An `FnOnce` closure,
-    /// called once: it can move what it captured (`start`'s settings) into the
-    /// factory instead of copying it.
+    /// registry, which only exist in here: the tip sources (through the
+    /// factory) and the reactor's amount rules read the same one. An `FnOnce`
+    /// closure, called once: it can move what it captured (`start`'s settings)
+    /// into the factory instead of copying it.
     async fn start_with<F: SourceFactory>(
         config: EngineConfig,
-        factory: impl FnOnce(watch::Receiver<TipSettings>, Arc<EmoteMirror>) -> F,
+        factory: impl FnOnce(watch::Receiver<TipSettings>, Arc<EmoteRegistry>) -> F,
     ) -> anyhow::Result<Self> {
         let server = &config.settings.server;
         let overlay = &config.settings.profile.overlay;
@@ -365,10 +368,8 @@ impl Engine {
         // The tip settings: read by the tip sources and the reactor's
         // amount rules, changed by the actor (`Controls`).
         let (tips_tx, tips_rx) = watch::channel(config.settings.profile.tips.clone());
-        let mirror = Arc::new(EmoteMirror::new(
-            config.settings.emotes.seventv && config.settings.emotes.seventv_mirror_twitch,
-        ));
-        let factory = factory(tips_rx.clone(), Arc::clone(&mirror));
+        let emotes = EmoteRegistry::new(config.settings.emotes.clone());
+        let factory = factory(tips_rx.clone(), Arc::clone(&emotes));
         let (reaction_status_tx, reaction_status_rx) = watch::channel(Default::default());
         let state = ServerState {
             hub: hub.clone(),
@@ -391,7 +392,7 @@ impl Engine {
             origins,
             reactions: reactions_tx,
             tips: tips_tx,
-            mirror,
+            emotes,
             themes_dir: config.themes_dir,
         });
 
@@ -409,6 +410,7 @@ impl Engine {
             converted_to_profiles: false,
             sources: Vec::new(),
             reactions: Default::default(),
+            seventv: SevenTvStatus::default(),
         });
         let (settings_tx, settings_rx) = watch::channel(config.settings);
         let (commands_tx, commands_rx) = mpsc::channel(32);
@@ -1309,5 +1311,249 @@ mod tests {
             7
         );
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Manual test messages enrich with 7TV emotes once `seventv` is enabled
+    /// (even without an active source or `seventv_everywhere`), and tip
+    /// platforms follow `seventv_everywhere`.
+    #[tokio::test]
+    async fn manual_messages_enrich_with_seventv_without_twitch_source() {
+        let mut settings = local();
+        assert!(!settings.emotes.seventv, "7TV is opt-in by default");
+        assert!(!settings.emotes.seventv_everywhere);
+
+        let engine = Engine::start(EngineConfig {
+            settings: std::mem::take(&mut settings),
+            ..EngineConfig::default()
+        })
+        .await
+        .unwrap();
+        let handle = engine.handle();
+        let (_, mut hub) = engine.hub().subscribe();
+
+        // Inject a global emote map so the test runs completely offline.
+        let mut globals = chat_7tv::EmoteMap::default();
+        globals.insert(
+            "Clap".into(),
+            chat_7tv::SevenTvEmote {
+                url: "https://cdn.7tv.app/emote/01CLAP/2x.webp".into(),
+                zero_width: false,
+            },
+        );
+        handle.controls.emotes.set_globals(globals);
+
+        let (_id, input) = handle.add_manual_source().await.unwrap();
+        let send_text = |id: &str, platform: ChatPlatform, text: &str| {
+            let mut msg = chat_core::demo::sample_messages(0).remove(0);
+            msg.id = id.into();
+            msg.platform = platform;
+            msg.text = text.into();
+            msg.emotes.clear();
+            msg.kind = MessageKind::Text;
+            ChatEvent::Message(msg)
+        };
+
+        // Default (7TV off): Twitch test message is not enriched.
+        input
+            .send(send_text("manual-1", ChatPlatform::Twitch, "Clap"))
+            .await
+            .unwrap();
+        let ChatEvent::Message(m) = timeout(WAIT, hub.recv()).await.unwrap().unwrap() else {
+            panic!("expected message");
+        };
+        assert!(m.emotes.is_empty());
+
+        // Turn 7TV on (everywhere still off):
+        // Twitch test message enriches immediately with globals; StreamElements does not.
+        handle
+            .edit_settings(|s| s.emotes.seventv = true)
+            .await
+            .unwrap();
+        input
+            .send(send_text("manual-2", ChatPlatform::Twitch, "Clap"))
+            .await
+            .unwrap();
+        let ChatEvent::Message(m) = timeout(WAIT, hub.recv()).await.unwrap().unwrap() else {
+            panic!("expected message");
+        };
+        assert_eq!(m.emotes.len(), 1);
+        assert_eq!(m.emotes[0].code, "Clap");
+        assert!(matches!(m.kind, MessageKind::EmoteOnly));
+
+        input
+            .send(send_text("manual-3", ChatPlatform::StreamElements, "Clap"))
+            .await
+            .unwrap();
+        let ChatEvent::Message(m) = timeout(WAIT, hub.recv()).await.unwrap().unwrap() else {
+            panic!("expected message");
+        };
+        assert!(m.emotes.is_empty());
+
+        // Turn on everywhere: StreamElements test message enriches too.
+        handle
+            .edit_settings(|s| s.emotes.seventv_everywhere = true)
+            .await
+            .unwrap();
+        input
+            .send(send_text("manual-4", ChatPlatform::StreamElements, "Clap"))
+            .await
+            .unwrap();
+        let ChatEvent::Message(m) = timeout(WAIT, hub.recv()).await.unwrap().unwrap() else {
+            panic!("expected message");
+        };
+        assert_eq!(m.emotes.len(), 1);
+        assert_eq!(m.emotes[0].code, "Clap");
+
+        engine.shutdown().await;
+    }
+
+    /// Configured-but-disabled Twitch and YouTube sources both pool their 7TV
+    /// emotes across every platform when `seventv_everywhere` is on, and
+    /// removing a source clears its emotes immediately.
+    #[tokio::test]
+    async fn disabled_twitch_and_youtube_sources_pool_seventv_until_removed() {
+        let engine = Engine::start(EngineConfig {
+            settings: local(),
+            ..EngineConfig::default()
+        })
+        .await
+        .unwrap();
+        let handle = engine.handle();
+        let (_, mut hub) = engine.hub().subscribe();
+
+        let twitch_id = handle
+            .add_stopped_source(SourceConfig::Twitch {
+                channel: "your_channel".into(),
+            })
+            .await
+            .unwrap();
+        let youtube_id = handle
+            .add_stopped_source(SourceConfig::YouTube {
+                video_id: None,
+                account: Some("UC_your_channel".into()),
+            })
+            .await
+            .unwrap();
+
+        // Pre-populate globals and both disabled channels offline before
+        // enabling 7TV so the actor's sync keeps them without touching the
+        // network.
+        handle
+            .controls
+            .emotes
+            .set_globals(chat_7tv::EmoteMap::default());
+        let mut twitch_emotes = chat_7tv::EmoteMap::default();
+        twitch_emotes.insert(
+            "catJAM".into(),
+            chat_7tv::SevenTvEmote {
+                url: "https://cdn.7tv.app/emote/01CAT/2x.webp".into(),
+                zero_width: false,
+            },
+        );
+        handle
+            .controls
+            .emotes
+            .set_background_twitch("your_channel", twitch_emotes);
+        let mut yt_emotes = chat_7tv::EmoteMap::default();
+        yt_emotes.insert(
+            "ytJam".into(),
+            chat_7tv::SevenTvEmote {
+                url: "https://cdn.7tv.app/emote/01YT/2x.webp".into(),
+                zero_width: false,
+            },
+        );
+        handle
+            .controls
+            .emotes
+            .set_background_youtube("UC_your_channel", yt_emotes);
+
+        handle
+            .edit_settings(|s| {
+                s.emotes.seventv = true;
+                s.emotes.seventv_everywhere = true;
+            })
+            .await
+            .unwrap();
+
+        // Status immediately reports both loaded custom channel sets.
+        let status = wait_for(&handle, |s| {
+            s.seventv.enabled && !s.seventv.loading && s.seventv.channels.len() == 2
+        })
+        .await;
+        assert_eq!(status.seventv.health(), Health::Ok);
+        assert_eq!(status.seventv.headline(), "2 custom");
+        let channel_summaries: Vec<String> = status
+            .seventv
+            .channels
+            .iter()
+            .map(SevenTvChannelStatus::summary)
+            .collect();
+        assert_eq!(
+            channel_summaries,
+            [
+                "Twitch: your_channel — 1 custom",
+                "YouTube: channel UC_your_channel — 1 custom",
+            ]
+        );
+
+        let (_manual_id, input) = handle.add_manual_source().await.unwrap();
+        let make_msg = |id: &str, platform: ChatPlatform, text: &str| {
+            let mut msg = chat_core::demo::sample_messages(0).remove(0);
+            msg.id = id.into();
+            msg.platform = platform;
+            msg.text = text.into();
+            msg.emotes.clear();
+            msg.kind = MessageKind::Text;
+            ChatEvent::Message(msg)
+        };
+
+        // Twitch gets YouTube's emote, YouTube gets Twitch's, tips get both.
+        input
+            .send(make_msg(
+                "manual-all-1",
+                ChatPlatform::StreamElements,
+                "catJAM ytJam",
+            ))
+            .await
+            .unwrap();
+        let ChatEvent::Message(m) = timeout(WAIT, hub.recv()).await.unwrap().unwrap() else {
+            panic!("expected message");
+        };
+        let codes: Vec<&str> = m.emotes.iter().map(|e| e.code.as_str()).collect();
+        assert_eq!(codes, ["catJAM", "ytJam"]);
+
+        // Removing the disabled Twitch source clears only Twitch's emote;
+        // YouTube's stays.
+        handle.remove_source(twitch_id).await.unwrap();
+        input
+            .send(make_msg(
+                "manual-all-2",
+                ChatPlatform::StreamElements,
+                "catJAM ytJam",
+            ))
+            .await
+            .unwrap();
+        let ChatEvent::Message(m) = timeout(WAIT, hub.recv()).await.unwrap().unwrap() else {
+            panic!("expected message");
+        };
+        let codes: Vec<&str> = m.emotes.iter().map(|e| e.code.as_str()).collect();
+        assert_eq!(codes, ["ytJam"]);
+
+        // Removing the disabled YouTube source clears YouTube's emote too.
+        handle.remove_source(youtube_id).await.unwrap();
+        input
+            .send(make_msg(
+                "manual-all-3",
+                ChatPlatform::StreamElements,
+                "catJAM ytJam",
+            ))
+            .await
+            .unwrap();
+        let ChatEvent::Message(m) = timeout(WAIT, hub.recv()).await.unwrap().unwrap() else {
+            panic!("expected message");
+        };
+        assert!(m.emotes.is_empty());
+
+        engine.shutdown().await;
     }
 }

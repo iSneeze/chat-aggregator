@@ -27,7 +27,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::config::{SourceConfig, YouTubeSettings};
 use crate::config_file::EmoteSettings;
-use crate::emotes::EmoteMirror;
+use crate::emotes::EmoteRegistry;
 
 pub(crate) trait SourceFactory: Send + Sync + 'static {
     type Source: ChatSource + Send + 'static;
@@ -122,10 +122,10 @@ pub(crate) struct Production {
     /// receiver, so a change reaches the running ones without a reconnect.
     /// The same channel the reactor's amount rules read (`Engine::start`).
     tips: watch::Receiver<TipSettings>,
-    /// Shared mirror where active Twitch sources publish their loaded 7TV
-    /// emotes so other platforms can use them when `seventv_mirror_twitch` is
-    /// enabled.
-    mirror: Arc<EmoteMirror>,
+    /// Shared 7TV registry where active Twitch and YouTube sources publish
+    /// their loaded 7TV emotes (for cross-platform mirroring and test
+    /// messages).
+    emote_registry: Arc<EmoteRegistry>,
     /// RPlay test builds: the settings folder, where RPlay sources write
     /// their raw chat capture. `None` without one (headless mode).
     #[cfg(feature = "rplay-capture")]
@@ -139,7 +139,7 @@ impl Production {
         emoji_cache: Option<PathBuf>,
         secrets: Option<SecretStore>,
         tips: watch::Receiver<TipSettings>,
-        mirror: Arc<EmoteMirror>,
+        emote_registry: Arc<EmoteRegistry>,
     ) -> Self {
         Self {
             youtube: std::sync::Mutex::new(youtube),
@@ -152,7 +152,7 @@ impl Production {
             emoji_cache,
             secrets,
             tips,
-            mirror,
+            emote_registry,
             #[cfg(feature = "rplay-capture")]
             rplay_capture: None,
         }
@@ -258,11 +258,15 @@ impl SourceFactory for Production {
     async fn build(&self, config: &SourceConfig) -> anyhow::Result<SourceSpec> {
         let seventv = self.emotes().seventv;
         Ok(match config {
-            SourceConfig::Twitch { channel } => SourceSpec::Twitch(TwitchSource {
-                channel: chat_twitch::normalize_channel(channel).map_err(SetupError)?,
-                seventv,
-                on_seventv: seventv.then(|| self.mirror.twitch_sink()),
-            }),
+            SourceConfig::Twitch { channel } => {
+                let normalized = chat_twitch::normalize_channel(channel).map_err(SetupError)?;
+                let label = format!("Twitch: {normalized}");
+                SourceSpec::Twitch(TwitchSource {
+                    channel: normalized,
+                    seventv,
+                    on_seventv: seventv.then(|| self.emote_registry.twitch_sink(label)),
+                })
+            }
             SourceConfig::Picarto { channel } => SourceSpec::Picarto(PicartoSource {
                 channel: chat_picarto::normalize_channel(channel).map_err(SetupError)?,
             }),
@@ -320,12 +324,14 @@ impl SourceFactory for Production {
                         }
                     }
                 };
+                let label = config.label_with(&settings);
                 SourceSpec::YouTube(YouTubeSource {
                     target,
                     emojis,
                     emoji_cache: self.emoji_cache.clone(),
                     learn_emojis: settings.learn_emojis,
                     seventv,
+                    on_seventv: seventv.then(|| self.emote_registry.youtube_sink(label)),
                 })
             }
         })
@@ -384,7 +390,7 @@ mod tests {
                 None,
                 Some(store.clone()),
                 watch::channel(TipSettings::default()).1,
-                Arc::new(EmoteMirror::new(false)),
+                EmoteRegistry::new(EmoteSettings::default()),
             )
         };
         let own = |account: Option<&str>| SourceConfig::YouTube {
@@ -439,7 +445,7 @@ mod tests {
             None,
             Some(store.clone()),
             watch::channel(TipSettings::default()).1,
-            Arc::new(EmoteMirror::new(false)),
+            EmoteRegistry::new(EmoteSettings::default()),
         );
         let streamelements = SourceConfig::StreamElements {
             account: "0123456789abcdef01234567".into(),

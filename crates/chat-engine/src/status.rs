@@ -162,6 +162,91 @@ pub struct Status {
     /// Chat reactions: the outputs in use, with a light each
     /// (`Health::from(&output.state)`), and how often each rule fired.
     pub reactions: ReactionStatus,
+    /// Loaded 7TV global and channel emote sets, for the status indicator in
+    /// Settings.
+    pub seventv: SevenTvStatus,
+}
+
+/// Live status of the engine's 7TV emote registry: whether global and custom
+/// channel sets have loaded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SevenTvStatus {
+    /// Whether `emotes.seventv` is switched on.
+    pub enabled: bool,
+    /// True while the global set or any configured channel set is still being
+    /// fetched.
+    pub loading: bool,
+    /// Number of loaded 7TV global emotes (`0` while off or not yet loaded).
+    pub globals: usize,
+    /// Every tracked Twitch and YouTube channel (active or disabled) and how
+    /// many custom emotes its 7TV set adds beyond globals.
+    pub channels: Vec<SevenTvChannelStatus>,
+}
+
+/// Load status for one Twitch or YouTube channel's 7TV emote set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SevenTvChannelStatus {
+    /// Human-readable channel label (e.g. `"Twitch: your_channel"`).
+    pub label: String,
+    /// True while this channel's 7TV fetch is still in flight.
+    pub loading: bool,
+    /// Custom channel emotes added on top of (or overriding) 7TV's global set.
+    pub custom_emotes: usize,
+}
+
+impl SevenTvChannelStatus {
+    /// Short per-channel line for the Settings indicator.
+    pub fn summary(&self) -> String {
+        if self.loading && self.custom_emotes == 0 {
+            format!("{} — loading…", self.label)
+        } else if self.custom_emotes > 0 {
+            format!("{} — {} custom", self.label, self.custom_emotes)
+        } else {
+            format!("{} — no set", self.label)
+        }
+    }
+}
+
+impl SevenTvStatus {
+    /// Status light colour for the 7TV indicator.
+    pub fn health(&self) -> Health {
+        if !self.enabled {
+            return Health::Off;
+        }
+        let any_loaded = self.globals > 0 || self.channels.iter().any(|c| c.custom_emotes > 0);
+        if self.loading {
+            Health::Warning
+        } else if any_loaded {
+            Health::Ok
+        } else {
+            Health::Warning
+        }
+    }
+
+    /// Headline text next to the status light.
+    pub fn headline(&self) -> String {
+        if !self.enabled {
+            return "Off".into();
+        }
+        let custom_total: usize = self.channels.iter().map(|c| c.custom_emotes).sum();
+        if self.loading && self.globals == 0 && custom_total == 0 {
+            return "Loading…".into();
+        }
+        if !self.loading && self.globals == 0 && custom_total == 0 {
+            return "Couldn't load emotes from 7tv.app".into();
+        }
+        let mut parts = Vec::new();
+        if self.globals > 0 {
+            parts.push(format!("{} global", self.globals));
+        }
+        if custom_total > 0 {
+            parts.push(format!("{custom_total} custom"));
+        }
+        if self.loading {
+            parts.push("loading…".into());
+        }
+        parts.join(" · ")
+    }
 }
 
 /// An output's light. Can't reach the program: red, since only the streamer
@@ -225,6 +310,7 @@ mod tests {
             converted_to_profiles: false,
             sources: vec![],
             reactions: ReactionStatus::default(),
+            seventv: SevenTvStatus::default(),
         };
         assert_eq!(all.overall(), Health::Off);
         all.sources

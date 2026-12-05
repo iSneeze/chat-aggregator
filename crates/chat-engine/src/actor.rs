@@ -5,7 +5,7 @@
 //! another. (Two windows changing settings at the same moment both get their
 //! change in: each runs on the settings the other one left.)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -25,7 +25,7 @@ use tracing::{info, warn};
 
 use crate::config::{SourceConfig, YouTubeSettings};
 use crate::config_file::{Settings, SourceEntry};
-use crate::emotes::EmoteMirror;
+use crate::emotes::EmoteRegistry;
 use crate::factory::{SourceFactory, is_login_required, needs_attention};
 use crate::settings::Controls;
 use crate::status::{SourceId, SourceState, SourceStatus, Status, label};
@@ -149,6 +149,9 @@ pub(crate) struct Actor<F> {
     /// The reactor's report (outputs, counts): a change is published right
     /// away, like the sites waiting above.
     reactions: watch::Receiver<ReactionStatus>,
+    /// Wakes whenever 7TV global or channel sets finish loading/changing so
+    /// Settings shows the updated indicator right away.
+    emotes_changed: watch::Receiver<u64>,
 }
 
 struct Slot {
@@ -320,6 +323,7 @@ impl<F: SourceFactory> Actor<F> {
     ) -> Self {
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let api_requests = controls.origins.requests();
+        let emotes_changed = controls.emotes.changes();
         Self {
             factory: Arc::new(factory),
             settings,
@@ -334,6 +338,7 @@ impl<F: SourceFactory> Actor<F> {
             connections,
             api_requests,
             reactions,
+            emotes_changed,
         }
     }
 
@@ -344,6 +349,7 @@ impl<F: SourceFactory> Actor<F> {
         for entry in sources {
             self.add(entry.config, entry.enabled);
         }
+        self.sync_background_emotes();
         self.publish();
     }
 
@@ -373,6 +379,8 @@ impl<F: SourceFactory> Actor<F> {
                 Ok(()) = self.api_requests.changed() => {}
                 // An output connected or lost its program, a rule fired.
                 Ok(()) = self.reactions.changed() => {}
+                // 7TV global or channel emotes finished loading or changed.
+                Ok(()) = self.emotes_changed.changed() => {}
                 () = shutdown.cancelled() => break,
             }
             self.publish();
@@ -391,6 +399,7 @@ impl<F: SourceFactory> Actor<F> {
         match command {
             Command::Add(config, start, reply) => {
                 let id = self.add(config, start);
+                self.sync_background_emotes();
                 self.save().await;
                 let _ = reply.send(Ok(id));
             }
@@ -409,6 +418,7 @@ impl<F: SourceFactory> Actor<F> {
                     Some(slot) => {
                         info!(source = %slot.source.label(), "removed");
                         let config = slot.source.config().cloned();
+                        self.sync_background_emotes();
                         if config.is_some() {
                             self.save().await;
                         }
@@ -429,6 +439,7 @@ impl<F: SourceFactory> Actor<F> {
                         let switched_on = slot.is_stopped() && slot.source.config().is_some();
                         slot.attempt = 0;
                         self.start(id);
+                        self.sync_background_emotes();
                         if switched_on {
                             self.save().await;
                         }
@@ -444,6 +455,7 @@ impl<F: SourceFactory> Actor<F> {
                         let switched_off = !slot.is_stopped() && slot.source.config().is_some();
                         slot.stop();
                         info!(source = %slot.source.label(), "stopped");
+                        self.sync_background_emotes();
                         if switched_off {
                             self.save().await;
                         }
@@ -566,6 +578,7 @@ impl<F: SourceFactory> Actor<F> {
                         if !was_stopped {
                             self.start(id);
                         }
+                        self.sync_background_emotes();
                         self.save().await;
                         Ok(())
                     }
@@ -640,6 +653,7 @@ impl<F: SourceFactory> Actor<F> {
         for entry in sources {
             self.add(entry.config, entry.enabled);
         }
+        self.sync_background_emotes();
         // `config.toml` names the new one now.
         self.save().await;
         Ok(())
@@ -704,8 +718,59 @@ impl<F: SourceFactory> Actor<F> {
             info!("emote settings changed");
             self.restart_emote_sources(!changes.youtube);
         }
+        if changes.emotes || changes.youtube {
+            self.sync_background_emotes();
+        }
         self.save().await;
         Ok(changes.youtube)
+    }
+
+    /// Keeps `EmoteRegistry` informed of every configured-but-disabled Twitch
+    /// channel and every configured YouTube channel (`UC…` ID) in the active
+    /// profile so 7TV pooling and test messages work without opening IRC or
+    /// waiting for a live broadcast.
+    fn sync_background_emotes(&self) {
+        let youtube = self.settings.borrow().youtube.clone();
+        let mut active_twitch = BTreeSet::new();
+        let mut stopped_twitch = BTreeMap::new();
+        let mut youtube_channels = BTreeMap::new();
+        for slot in self.slots.values() {
+            match &slot.source {
+                SlotSource::Configured(SourceConfig::Twitch { channel }) => {
+                    if let Ok(normalized) = chat_twitch::normalize_channel(channel) {
+                        if slot.is_stopped() {
+                            let label = format!("Twitch: {normalized}");
+                            stopped_twitch.insert(normalized, label);
+                        } else {
+                            active_twitch.insert(normalized);
+                        }
+                    }
+                }
+                SlotSource::Configured(
+                    config @ SourceConfig::YouTube {
+                        video_id: None,
+                        account,
+                    },
+                ) => {
+                    let channel_id = youtube
+                        .account_for(account.as_deref())
+                        .map(|listed| listed.channel_id.clone())
+                        .or_else(|| account.clone());
+                    if let Some(id) = channel_id
+                        && !id.trim().is_empty()
+                    {
+                        youtube_channels.insert(id, config.label_with(&youtube));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A channel that already has an active Twitch source doesn't need a
+        // duplicate background lookup.
+        stopped_twitch.retain(|ch, _| !active_twitch.contains(ch));
+        self.controls
+            .emotes
+            .sync_background_channels(&stopped_twitch, &youtube_channels);
     }
 
     /// Restarts every source that resolves 7TV emotes (Twitch, and YouTube if
@@ -771,7 +836,7 @@ impl<F: SourceFactory> Actor<F> {
 
         let factory = self.factory.clone();
         let hub = self.controls.hub.clone();
-        let mirror = self.controls.mirror.clone();
+        let emotes = self.controls.emotes.clone();
         let stats = slot.stats.clone();
         let source = slot.source.clone();
         let internal = self.internal_tx.clone();
@@ -791,10 +856,10 @@ impl<F: SourceFactory> Actor<F> {
             let run = async {
                 match &source {
                     SlotSource::Configured(config) => {
-                        run_source(&*factory, config, &hub, &mirror, &stats, reporter).await
+                        run_source(&*factory, config, &hub, &emotes, &stats, reporter).await
                     }
                     SlotSource::Manual(input) => {
-                        run_manual(input, &hub, &mirror, &stats, reporter).await
+                        run_manual(input, &hub, &emotes, &stats, reporter).await
                     }
                 }
             };
@@ -910,6 +975,7 @@ impl<F: SourceFactory> Actor<F> {
             converted_to_profiles: self.store.converted(),
             sources,
             reactions: self.reactions.borrow().clone(),
+            seventv: self.controls.emotes.status(),
         };
         self.status.send_if_modified(|status| {
             let changed = *status != next;
@@ -925,7 +991,7 @@ async fn run_source<F: SourceFactory>(
     factory: &F,
     config: &SourceConfig,
     hub: &Hub,
-    mirror: &EmoteMirror,
+    emotes: &EmoteRegistry,
     stats: &Stats,
     activity: Reporter,
 ) -> anyhow::Result<()> {
@@ -935,14 +1001,9 @@ async fn run_source<F: SourceFactory>(
     // instead of silently taking this task down with it. Abort-on-drop, so
     // aborting this task (stop, shutdown) also stops the source.
     let run = AbortOnDropHandle::new(tokio::spawn(source.run(tx, activity)));
-    // Mirror Twitch 7TV emotes onto other real platforms, not onto Twitch
-    // itself (it already resolves its own) or Demo sample messages.
-    let should_mirror = !matches!(config, SourceConfig::Twitch { .. } | SourceConfig::Demo);
     // Ends when the source drops its sender, i.e. when it has finished.
     while let Some(mut event) = rx.recv().await {
-        if should_mirror {
-            mirror.enrich(&mut event);
-        }
+        emotes.enrich_source(config, &mut event);
         stats.record(&event);
         hub.publish(event);
     }
@@ -957,14 +1018,14 @@ async fn run_source<F: SourceFactory>(
 async fn run_manual(
     input: &tokio::sync::Mutex<mpsc::Receiver<ChatEvent>>,
     hub: &Hub,
-    mirror: &EmoteMirror,
+    emotes: &EmoteRegistry,
     stats: &Stats,
     activity: Reporter,
 ) -> anyhow::Result<()> {
     let mut input = input.lock().await;
     activity.set(Activity::Receiving);
     while let Some(mut event) = input.recv().await {
-        mirror.enrich(&mut event);
+        emotes.enrich_manual(&mut event);
         stats.record(&event);
         hub.publish(event);
     }

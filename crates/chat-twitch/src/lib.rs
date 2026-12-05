@@ -23,8 +23,7 @@ mod badges;
 
 use badges::BadgeMap;
 
-/// Callback invoked whenever a [`TwitchSource`] loads its 7TV emote map.
-pub type SevenTvSink = Arc<dyn Fn(SevenTvEmotes) + Send + Sync>;
+pub use chat_7tv::SevenTvSink;
 
 pub struct TwitchSource {
     pub channel: String,
@@ -62,6 +61,31 @@ pub fn normalize_channel(input: &str) -> Result<String, String> {
     twitch_irc::validate::validate_login(&channel)
         .map(|()| channel)
         .map_err(|e| format!("invalid Twitch channel name: {e}"))
+}
+
+/// Fetches a Twitch channel's 7TV emotes (global + channel set) by login name
+/// without opening a Twitch IRC chat connection.
+///
+/// Used for configured-but-disabled Twitch sources so cross-platform mirroring
+/// and test messages can still resolve that channel's 7TV emotes.
+pub async fn fetch_seventv_for_channel(channel: &str) -> anyhow::Result<SevenTvEmotes> {
+    let channel = normalize_channel(channel).map_err(anyhow::Error::msg)?;
+    let Some(user_id) = BadgeMap::fetch_user_id(&channel).await? else {
+        debug!(
+            channel,
+            "Twitch channel not found; skipping 7TV channel set"
+        );
+        return Ok(SevenTvEmotes::default());
+    };
+    let set = chat_7tv::fetch_for_channel(SevenTvPlatform::Twitch, &user_id).await?;
+    debug!(
+        channel,
+        user_id,
+        emote_set_id = ?set.emote_set_id,
+        count = set.emotes.len(),
+        "loaded 7TV emotes for disabled Twitch channel"
+    );
+    Ok(set.emotes)
 }
 
 impl ChatSource for TwitchSource {
@@ -301,11 +325,7 @@ fn unique_emotes(emotes: &[Emote]) -> Vec<EmoteRef> {
 /// Merges native Twitch emotes with matched 7TV emotes (native Twitch emotes
 /// take precedence on code collision) and reports whether the message consists
 /// solely of emotes and whitespace.
-fn resolve_emotes(
-    text: &str,
-    native: &[Emote],
-    seventv: &SevenTvEmotes,
-) -> (Vec<EmoteRef>, bool) {
+fn resolve_emotes(text: &str, native: &[Emote], seventv: &SevenTvEmotes) -> (Vec<EmoteRef>, bool) {
     let mut emotes = unique_emotes(native);
     let mut covered = twitch_emote_byte_ranges(text, native);
     if !seventv.is_empty() {
@@ -338,11 +358,7 @@ fn twitch_emote_byte_ranges(text: &str, emotes: &[Emote]) -> Vec<Range<usize>> {
         .collect()
 }
 
-fn convert_privmsg(
-    p: PrivmsgMessage,
-    badges: &BadgeMap,
-    seventv: &SevenTvEmotes,
-) -> ChatMessage {
+fn convert_privmsg(p: PrivmsgMessage, badges: &BadgeMap, seventv: &SevenTvEmotes) -> ChatMessage {
     let (emotes, emote_only) = resolve_emotes(&p.message_text, &p.emotes, seventv);
     // Bits arrive as a normal chat message carrying a "bits" tag.
     let kind = match p.bits {
@@ -1114,9 +1130,16 @@ mod tests {
         assert!(matches!(mixed.kind, MessageKind::EmoteOnly));
         assert_eq!(mixed.emotes.len(), 2);
         assert_eq!(mixed.emotes[0].code, "Kappa");
-        assert!(mixed.emotes[0].url.starts_with("https://static-cdn.jtvnw.net/"));
+        assert!(
+            mixed.emotes[0]
+                .url
+                .starts_with("https://static-cdn.jtvnw.net/")
+        );
         assert_eq!(mixed.emotes[1].code, "catJAM");
-        assert_eq!(mixed.emotes[1].url, "https://cdn.7tv.app/emote/01CAT/2x.webp");
+        assert_eq!(
+            mixed.emotes[1].url,
+            "https://cdn.7tv.app/emote/01CAT/2x.webp"
+        );
 
         // Pure 7TV emote-only message.
         let pure = convert_msg_with(

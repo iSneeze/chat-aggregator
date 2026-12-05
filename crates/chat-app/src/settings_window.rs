@@ -25,7 +25,7 @@ use gpui_kit::*;
 use crate::app_config::{AppConfig, edit_settings};
 use crate::appearance;
 use crate::paid;
-use crate::ui::{Debouncer, open_folder};
+use crate::ui::{Debouncer, light, open_folder};
 
 /// The dropdown's entries: the value saved in `config.toml`, and its label.
 const APPEARANCES: [(Appearance, &str, &str); 4] = [
@@ -98,7 +98,7 @@ struct Draft {
     api_key: String,
     learn_emojis: bool,
     seventv: bool,
-    seventv_mirror_twitch: bool,
+    seventv_everywhere: bool,
     /// What the overlay leaves out, sorted (so the file doesn't change
     /// with the order switches were flipped in).
     hide: Vec<Hide>,
@@ -122,7 +122,7 @@ impl Draft {
             api_key: settings.youtube.api_key.clone().unwrap_or_default(),
             learn_emojis: settings.youtube.learn_emojis,
             seventv: settings.emotes.seventv,
-            seventv_mirror_twitch: settings.emotes.seventv_mirror_twitch,
+            seventv_everywhere: settings.emotes.seventv_everywhere,
             hide: settings.profile.overlay.hide.clone(),
             tip_currency: settings.profile.tips.currency.clone(),
             tip_tiers: settings.profile.tips.tiers.map(|amount| amount.to_string()),
@@ -178,7 +178,7 @@ impl Draft {
         settings.youtube.api_key = Some(self.api_key).filter(|key| !key.is_empty());
         settings.youtube.learn_emojis = self.learn_emojis;
         settings.emotes.seventv = self.seventv;
-        settings.emotes.seventv_mirror_twitch = self.seventv_mirror_twitch;
+        settings.emotes.seventv_everywhere = self.seventv_everywhere;
     }
 }
 
@@ -268,6 +268,24 @@ impl SettingsWindow {
                 }
             }));
         }
+        // Redraw when the 7TV load status changes (global or channel sets
+        // finish loading), without waking on every chat message.
+        let mut status_rx = engine.status();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let mut shown = status_rx.borrow_and_update().seventv.clone();
+            while status_rx.changed().await.is_ok() {
+                let current = status_rx.borrow_and_update().seventv.clone();
+                if current == shown {
+                    continue;
+                }
+                shown = current;
+                if weak.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
         Self {
             engine,
             config,
@@ -364,8 +382,8 @@ impl SettingsWindow {
         self.apply_now(|draft| draft.seventv = on, cx);
     }
 
-    fn set_seventv_mirror_twitch(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.apply_now(|draft| draft.seventv_mirror_twitch = on, cx);
+    fn set_seventv_everywhere(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.apply_now(|draft| draft.seventv_everywhere = on, cx);
     }
 
     /// Shows (`on`) or hides the overlay's messages of `items`.
@@ -507,7 +525,10 @@ impl SettingsWindow {
         let seventv = {
             let (read, write) = (view.clone(), view.clone());
             SettingField::switch(
-                move |cx| read.upgrade().is_some_and(|view| view.read(cx).draft.seventv),
+                move |cx| {
+                    read.upgrade()
+                        .is_some_and(|view| view.read(cx).draft.seventv)
+                },
                 move |on, cx| {
                     if let Some(view) = write.upgrade() {
                         view.update(cx, |this, cx| this.set_seventv(on, cx));
@@ -515,19 +536,45 @@ impl SettingsWindow {
                 },
             )
         };
-        let seventv_mirror_twitch = {
+        let seventv_everywhere = {
             let (read, write) = (view.clone(), view.clone());
             SettingField::switch(
                 move |cx| {
                     read.upgrade()
-                        .is_some_and(|view| view.read(cx).draft.seventv_mirror_twitch)
+                        .is_some_and(|view| view.read(cx).draft.seventv_everywhere)
                 },
                 move |on, cx| {
                     if let Some(view) = write.upgrade() {
-                        view.update(cx, |this, cx| this.set_seventv_mirror_twitch(on, cx));
+                        view.update(cx, |this, cx| this.set_seventv_everywhere(on, cx));
                     }
                 },
             )
+        };
+        let seventv_status = {
+            let engine = self.engine.clone();
+            SettingField::render(move |_, _, cx| {
+                let status = engine.status().borrow().seventv.clone();
+                let muted = cx.theme().muted_foreground;
+                let headline = h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(light(status.health(), cx))
+                    .child(
+                        div()
+                            .text_sm()
+                            .when(!status.enabled, |d| d.text_color(muted))
+                            .child(status.headline()),
+                    );
+                let channels = status
+                    .channels
+                    .iter()
+                    .map(|ch| div().text_xs().text_color(muted).child(ch.summary()));
+                v_flex()
+                    .gap_1()
+                    .items_end()
+                    .child(headline)
+                    .children(channels)
+            })
         };
         // Where programs connect: the running server's address (a changed
         // port only applies after a restart).
@@ -736,13 +783,18 @@ impl SettingsWindow {
                          (fetched from 7tv.app, no login).",
                     ),
                     SettingItem::new(
-                        "Mirror Twitch 7TV emotes",
-                        seventv_mirror_twitch.default_value(false),
+                        "Use 7TV emotes everywhere",
+                        seventv_everywhere.default_value(false),
                     )
                     .description(
-                        "Uses your connected Twitch channel's 7TV emotes on other platforms \
-                         too (YouTube, Picarto, RPlay). Handy when multistreaming without \
-                         linking those accounts on 7tv.app. Applies to new messages right away.",
+                        "Combines 7TV global emotes and all configured Twitch/YouTube \
+                         channel sets (even disabled sources) and applies them across \
+                         every platform (Twitch, YouTube, Picarto, RPlay, tips). \
+                         Applies while 7TV emotes is on.",
+                    ),
+                    SettingItem::new("7TV status", seventv_status).description(
+                        "Shows whether 7TV global emotes and each configured Twitch or \
+                         YouTube channel's custom emote set have loaded.",
                     ),
                 ]),
             ),
@@ -1178,6 +1230,22 @@ mod tests {
         let chat = [Hide::Text, Hide::EmoteOnly];
         run_until(cx, || {
             ui.saved().is_some_and(|f| f.profile.overlay.hide == chat)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn seventv_switches_default_off_and_save_immediately(cx: &mut TestAppContext) {
+        let ui = open(cx, "seventv");
+        let defaults = ui.engines().emotes;
+        assert!(!defaults.seventv);
+        assert!(!defaults.seventv_everywhere);
+
+        ui.view().update(cx, |this, cx| {
+            this.set_seventv_everywhere(true, cx);
+        });
+        run_until(cx, || {
+            ui.saved()
+                .is_some_and(|f| !f.emotes.seventv && f.emotes.seventv_everywhere)
         });
     }
 }

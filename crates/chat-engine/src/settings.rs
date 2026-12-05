@@ -18,7 +18,7 @@ use chat_server::{ApiOrigins, OverlayConfig};
 use tokio::sync::watch;
 
 use crate::config_file::Settings;
-use crate::emotes::EmoteMirror;
+use crate::emotes::EmoteRegistry;
 
 /// The running parts that settings steer, besides the sources (the actor
 /// restarts those itself). The server reads the other ends of these
@@ -36,9 +36,9 @@ pub(crate) struct Controls {
     /// reactor's amount rules (the tip currency) and the tip sources
     /// (through the source factory, see `Engine::start`).
     pub(crate) tips: watch::Sender<TipSettings>,
-    /// Mirrors active Twitch sources' 7TV emotes onto other platforms when
-    /// `emotes.seventv && emotes.seventv_mirror_twitch`.
-    pub(crate) mirror: Arc<EmoteMirror>,
+    /// Shared 7TV emote registry (global emotes + active Twitch/YouTube channel
+    /// sets for cross-platform mirroring and test messages).
+    pub(crate) emotes: Arc<EmoteRegistry>,
     /// Where theme names in the settings are looked up.
     pub(crate) themes_dir: Option<PathBuf>,
 }
@@ -100,10 +100,9 @@ impl Controls {
         if now.tips != was.tips {
             self.tips.send_replace(now.tips.clone());
         }
-        // Mirroring applies live to the next message: no source restart needed
-        // unless `seventv` itself switched on or off.
-        self.mirror
-            .set_enabled(new.emotes.seventv && new.emotes.seventv_mirror_twitch);
+        // Cross-platform 7TV pooling applies live to the next message: no
+        // source restart needed unless `seventv` itself switched on or off.
+        self.emotes.apply(new.emotes.clone());
         // (A new port only applies at the next start: the server keeps its
         // socket until then.)
         SourceChanges {
@@ -146,7 +145,7 @@ mod tests {
             origins: Arc::new(ApiOrigins::new([], false)),
             reactions,
             tips,
-            mirror: Arc::new(EmoteMirror::new(false)),
+            emotes: EmoteRegistry::new(crate::EmoteSettings::default()),
             themes_dir: None,
         };
         let server = Server {
@@ -199,12 +198,12 @@ mod tests {
             .insert("default".into(), opts.clone());
         new.profile.reactions.paused = true;
         new.profile.tips.currency = "EUR".into();
-        new.emotes.seventv_mirror_twitch = true;
+        new.emotes.seventv_everywhere = true;
 
         assert_eq!(
             controls.apply(&old, &new),
             SourceChanges::default(),
-            "YouTube and 7TV enabled flag unchanged; mirroring applies live"
+            "YouTube and 7TV enabled flag unchanged; cross-platform pooling applies live"
         );
         assert!(changed(&server.overlay));
         assert!(server.overlay.borrow().stagger.is_off());
@@ -231,7 +230,7 @@ mod tests {
         new.profile.overlay.theme = Some("minimal".into());
         new.profile.overlay.newest = Newest::Top;
         new.youtube.api_key = Some("key".into());
-        new.emotes.seventv = false;
+        new.emotes.seventv = true;
 
         assert_eq!(
             controls.apply(&old, &new),
