@@ -1,0 +1,1438 @@
+<!doctype html>
+<!--
+  Poll: a widget for chat-aggregator.
+
+  A live cross-platform poll across every connected chat (Twitch, YouTube,
+  Picarto, RPlay). Invisible when idle so the OBS browser source can stay
+  enabled all stream, then slides in when a poll starts and fades away
+  after the results linger.
+
+  Chat commands, from you or your moderators (configurable):
+
+    !poll Question? | A | B | C     start a poll (2 to 8 options)
+    !poll 90s Question? | A | B     start with a custom timer (30s, 2m, 1m30s, 0s)
+    !poll Question?                 quick Yes / No poll (no | separator)
+    !poll add 30s                   extend an active timed poll
+    !poll close                     close voting early and show the winner
+    !poll clear                     hide the poll immediately
+
+  Viewers vote from any platform:
+
+    number mode (default)   1–8, #1, !1, !vote 1 (and yes/no/y/n on Yes/No polls)
+    command mode            !vote 1 (and !vote yes/no/y/n on Yes/No polls)
+
+  Each viewer gets one vote, deduplicated per (platform, author.id). Viewers
+  can change their vote before the poll closes (unless switched off), and
+  bans/timeouts (`clear_user`) retract that viewer's vote automatically.
+
+  Theme matching: with Style set to "theme" (the default), the widget loads
+  chat-aggregator's active overlay stylesheet (`../theme/overlay.css`) and
+  inherits its colours, corner rounding and font — including your custom
+  theme options and imported fonts. Pick "dark", "light" or "minimal" for a
+  standalone look instead.
+
+  Needs the JSON API switched on (app: ⚙ Settings → Connection → JSON API;
+  headless: `--api`). Use it as an OBS browser source sized like your canvas
+  (the page background is transparent):
+
+    from the app   its Widgets window: pick the settings, Copy URL, and
+                   paste it into a browser source's URL field.
+                   http://127.0.0.1:7878/widgets/poll?position=bottom-left
+    as a file      "Local file", this file picked. OBS takes no URL query
+                   there, so change the defaults in the settings block below.
+
+  For testing, also in the URL query:
+
+    ?demo=1        starts a sample poll, enables the keys below, and never
+                   reads or writes saved poll state
+    ?bg=%23202030  page background
+    ?ws=ws://127.0.0.1:7878/api/v1/ws   API address (default: the app the
+                   page came from, else port 7878)
+
+  Keys with ?demo=1: 1 start a 4-option poll, 2 start a Yes/No poll,
+  3 start an 8-option poll, V cast one vote, B burst of 15 votes,
+  + extend by 30s, C close early, X clear/hide.
+
+  Chat is untrusted: nothing from chat reaches the page as HTML. Questions,
+  options and labels are written only via `textContent`. Colours go in only
+  as checked hex codes, font names as CSS property values.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Poll</title>
+<script type="application/json" id="widget">
+{
+  "title": "Poll",
+  "description": "A live poll across all your chats. Start one from chat with !poll Question? | Option 1 | Option 2 (2–8 options, or !poll Question? for Yes/No; add a timer like !poll 90s …). Viewers vote with 1–8 (or yes/no/y/n). Manage with !poll add 30s, !poll close, or !poll clear.",
+  "settings": [
+    {
+      "name": "duration", "label": "Default duration", "type": "number", "default": 60,
+      "min": 0, "max": 3600, "step": 15, "unit": "s",
+      "help": "Used when a poll command doesn't include a time (!poll 90s …). 0: no time limit (close with !poll close)."
+    },
+    {
+      "name": "linger", "label": "Show result for", "type": "number", "default": 15,
+      "min": 0, "max": 300, "step": 5, "unit": "s",
+      "help": "How long the final results stay on screen after closing before fading away. 0: stay until !poll clear or a new poll."
+    },
+    {
+      "name": "vote_mode", "label": "How chat votes", "type": "choice", "default": "number",
+      "options": ["number", "command"],
+      "help": "number: viewers type 1–8 (or #1, !1, !vote 1; plus yes/no/y/n on Yes/No polls). command: requires !vote 1 (or !vote yes/no/y/n), useful in very fast chats."
+    },
+    {
+      "name": "change_vote", "label": "Allow changing vote", "type": "bool", "default": true,
+      "help": "On: a viewer typing another option moves their vote before the poll closes. Off: their first vote locks in."
+    },
+    {
+      "name": "sub_weight", "label": "Sub / member vote weight", "type": "number", "default": 1,
+      "min": 1, "max": 5, "step": 1, "unit": "x",
+      "help": "1: off (everyone gets 1 vote). Higher: Twitch subs, YouTube members and Picarto subs count for that many votes."
+    },
+    {
+      "name": "show_counts", "label": "Show vote counts", "type": "bool", "default": true,
+      "help": "Show the number of votes next to each option's percentage."
+    },
+    {
+      "name": "commands", "label": "Who can run polls", "type": "choice", "default": "mods",
+      "options": ["mods", "broadcaster"],
+      "help": "mods: you and your moderators. broadcaster: only you."
+    },
+    {
+      "name": "command", "label": "Command word", "type": "text", "default": "!poll",
+      "help": "What poll commands start with (!poll, !vote …)."
+    },
+    {
+      "name": "style", "label": "Look", "type": "choice", "default": "theme",
+      "options": ["theme", "dark", "light", "minimal"],
+      "help": "theme: matches your active chat theme's colours, corners and font (updates when the OBS source refreshes). dark / light: standalone cards. minimal: just the question, timer and slim progress bars with outlined text."
+    },
+    {
+      "name": "accent", "label": "Accent colour", "type": "text", "default": "",
+      "help": "Optional hex override for the bars and winner highlight (#7c6cff, #ffca28 …). Empty: uses your theme's or style's colour."
+    },
+    {
+      "name": "position", "label": "Position", "type": "choice", "default": "top-right",
+      "options": ["top-left", "top-right", "bottom-left", "bottom-right", "center"],
+      "help": "Where the poll sits in the OBS browser source."
+    },
+    {
+      "name": "scale", "label": "Size", "type": "number", "default": 100,
+      "min": 50, "max": 200, "step": 5, "unit": "%"
+    },
+    {
+      "name": "font", "label": "Font", "type": "font", "default": "",
+      "help": "Pick an installed or imported font. Empty: uses your chat theme's font (in theme look) or a clean sans-serif."
+    },
+    {
+      "name": "keep", "label": "Keep poll through reloads", "type": "bool", "default": true,
+      "help": "On: keeps an active or recent poll when OBS reloads the page. Off: starts hidden on every load."
+    }
+  ]
+}
+</script>
+<style>
+  /* Base defaults — overridden by the active style preset below and, in
+     "theme" mode, by the active chat overlay's --chat-* custom properties. */
+  :root {
+    --poll-scale: 1;
+    --poll-bg-color: #141520;
+    --poll-bg-opacity: 90%;
+    --poll-text: #f4f5fa;
+    --poll-accent: #7c6cff;
+    --poll-radius: 14px;
+    --poll-font: "Inter", "Segoe UI", system-ui, sans-serif,
+      "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
+    --poll-shadow: 0 14px 36px rgb(0 0 0 / 0.42), 0 2px 8px rgb(0 0 0 / 0.28);
+    --poll-text-shadow: none;
+  }
+
+  /* Match active chat theme: read --chat-* tokens from ../theme/overlay.css
+     with safe fallbacks (for Minimal or very transparent themes). Explicit
+     --accent-override / --font-override from widget settings still win. */
+  :root[data-style="theme"] {
+    --poll-bg-color: var(--chat-bg-color, #141520);
+    --poll-bg-opacity: max(var(--chat-bg-opacity, 88%), 76%);
+    --poll-text: var(--chat-text, #f4f5fa);
+    --poll-accent: var(--accent-override, var(--chat-accent, #7c6cff));
+    --poll-radius: var(--chat-radius, 14px);
+    --poll-font: var(--font-override, var(--chat-font, "Inter", "Segoe UI", system-ui, sans-serif));
+  }
+
+  :root[data-style="dark"] {
+    --poll-bg-color: #13141f;
+    --poll-bg-opacity: 90%;
+    --poll-text: #f5f6fb;
+    --poll-accent: var(--accent-override, #7c6cff);
+    --poll-radius: 14px;
+    --poll-font: var(--font-override, "Inter", "Segoe UI", system-ui, sans-serif);
+  }
+
+  :root[data-style="light"] {
+    --poll-bg-color: #fbfcfe;
+    --poll-bg-opacity: 95%;
+    --poll-text: #181a28;
+    --poll-accent: var(--accent-override, #5b4bff);
+    --poll-radius: 14px;
+    --poll-font: var(--font-override, "Inter", "Segoe UI", system-ui, sans-serif);
+    --poll-shadow: 0 14px 34px rgb(15 18 35 / 0.2), 0 2px 8px rgb(15 18 35 / 0.12);
+  }
+
+  :root[data-style="minimal"] {
+    --poll-bg-color: transparent;
+    --poll-bg-opacity: 0%;
+    --poll-text: #ffffff;
+    --poll-accent: var(--accent-override, #7c6cff);
+    --poll-radius: 0px;
+    --poll-font: var(--font-override, "Inter", "Segoe UI", system-ui, sans-serif);
+    --poll-shadow: none;
+    /* Crisp dark outline + soft drop shadow, matching the Minimal chat theme */
+    --poll-text-shadow:
+      -1px -1px 0 rgb(0 0 0 / 0.88),
+       1px -1px 0 rgb(0 0 0 / 0.88),
+      -1px  1px 0 rgb(0 0 0 / 0.88),
+       1px  1px 0 rgb(0 0 0 / 0.88),
+       0 2px 4px rgb(0 0 0 / 0.65);
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: transparent !important;
+  }
+
+  #stage {
+    position: fixed;
+    inset: 0;
+    padding: clamp(16px, 2.4vmin, 36px);
+    display: flex;
+    pointer-events: none;
+    font-family: var(--poll-font), "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
+    font-size: calc(16px * var(--poll-scale));
+    line-height: 1.35;
+    color: var(--poll-text);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  #stage[data-pos="top-left"]     { align-items: flex-start; justify-content: flex-start; }
+  #stage[data-pos="top-right"]    { align-items: flex-start; justify-content: flex-end; }
+  #stage[data-pos="bottom-left"]  { align-items: flex-end;   justify-content: flex-start; }
+  #stage[data-pos="bottom-right"] { align-items: flex-end;   justify-content: flex-end; }
+  #stage[data-pos="center"]       { align-items: center;     justify-content: center; }
+
+  /* The poll card. Uses CSS gradients/borders rather than backdrop-filter
+     so it looks identical inside OBS's transparent Browser Source. */
+  #card {
+    --surface: color-mix(in srgb, var(--poll-bg-color) var(--poll-bg-opacity), transparent);
+    --muted: color-mix(in srgb, var(--poll-text) 64%, transparent);
+    --border: color-mix(in srgb, var(--poll-text) 16%, transparent);
+    --track: color-mix(in srgb, var(--poll-text) 9%, transparent);
+    --fill: color-mix(in srgb, var(--poll-accent) 26%, transparent);
+    --fill-strong: color-mix(in srgb, var(--poll-accent) 40%, transparent);
+
+    position: relative;
+    width: min(25.5em, calc(100vw - 2 * clamp(16px, 2.4vmin, 36px)));
+    border-radius: var(--poll-radius);
+    background:
+      linear-gradient(
+        180deg,
+        color-mix(in srgb, var(--poll-text) 6%, transparent) 0%,
+        transparent 38%
+      ),
+      var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--poll-shadow);
+    text-shadow: var(--poll-text-shadow);
+    overflow: hidden;
+
+    opacity: 0;
+    transform: translateY(0.75em) scale(0.985);
+    visibility: hidden;
+    transition:
+      opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 300ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0s linear 300ms;
+  }
+
+  #card.is-visible {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    visibility: visible;
+    transition:
+      opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0s linear 0s;
+  }
+
+  /* Countdown progress rail flush across the top edge. */
+  #rail {
+    height: 0.24em;
+    width: 100%;
+    background: color-mix(in srgb, var(--poll-text) 10%, transparent);
+    overflow: hidden;
+  }
+  #rail.is-hidden {
+    display: none;
+  }
+  #rail-fill {
+    height: 100%;
+    width: 100%;
+    background: var(--poll-accent);
+    transform-origin: left center;
+    transform: scaleX(1);
+  }
+  #card.is-urgent #rail-fill {
+    background: #ff5c5c;
+  }
+
+  .body {
+    padding: 0.95em 1.05em 0.9em;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65em;
+  }
+
+  /* Header: status pill + countdown clock */
+  .head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75em;
+    font-size: 0.74em;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45em;
+    color: var(--poll-accent);
+  }
+  .badge__dot {
+    width: 0.56em;
+    height: 0.56em;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 0 0 0.55em currentColor;
+    animation: pulse-dot 1.6s ease-in-out infinite;
+  }
+  #card.is-closed .badge__dot {
+    animation: none;
+    box-shadow: none;
+    opacity: 0.75;
+  }
+
+  @keyframes pulse-dot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50%      { opacity: 0.45; transform: scale(0.82); }
+  }
+
+  #clock {
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+    letter-spacing: 0.04em;
+  }
+  #card.is-urgent #clock {
+    color: #ff6b6b;
+  }
+
+  #question {
+    margin: 0;
+    font-size: 1.08em;
+    font-weight: 750;
+    line-height: 1.26;
+    overflow-wrap: anywhere;
+  }
+
+  /* Option rows */
+  #options {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.46em;
+  }
+  #card.is-dense #options {
+    gap: 0.34em;
+  }
+
+  .opt {
+    position: relative;
+    border-radius: max(6px, calc(var(--poll-radius) * 0.62));
+    background: var(--track);
+    border: 1px solid color-mix(in srgb, var(--poll-text) 10%, transparent);
+    overflow: hidden;
+    transition:
+      border-color 220ms ease,
+      opacity 300ms ease,
+      transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 260ms ease;
+  }
+
+  .opt__fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 0%;
+    background: linear-gradient(
+      90deg,
+      var(--fill) 0%,
+      color-mix(in srgb, var(--poll-accent) 34%, transparent) 100%
+    );
+    border-right: 2px solid transparent;
+    transition:
+      width 340ms cubic-bezier(0.22, 1, 0.36, 1),
+      background 240ms ease,
+      border-color 240ms ease;
+  }
+  .opt.has-votes .opt__fill {
+    border-right-color: color-mix(in srgb, var(--poll-accent) 75%, transparent);
+  }
+
+  .opt__row {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: 0.62em;
+    padding: 0.5em 0.68em 0.5em 0.52em;
+  }
+  #card.is-dense .opt__row {
+    padding: 0.36em 0.62em 0.36em 0.46em;
+    font-size: 0.94em;
+  }
+
+  .opt__num {
+    flex: none;
+    min-width: 1.65em;
+    height: 1.65em;
+    padding: 0 0.32em;
+    border-radius: max(5px, calc(var(--poll-radius) * 0.42));
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.84em;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    background: color-mix(in srgb, var(--poll-text) 13%, transparent);
+    color: var(--poll-text);
+    transition: background 220ms ease, color 220ms ease;
+  }
+
+  .opt__label {
+    flex: 1;
+    min-width: 0;
+    font-size: 0.94em;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .opt__stats {
+    flex: none;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.4em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .opt__pct {
+    font-size: 0.92em;
+    font-weight: 750;
+  }
+  .opt__cnt {
+    font-size: 0.78em;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  #card.no-counts .opt__cnt {
+    display: none;
+  }
+
+  /* Leading option while live */
+  .opt.is-leading {
+    border-color: color-mix(in srgb, var(--poll-accent) 55%, transparent);
+  }
+  .opt.is-leading .opt__num {
+    background: var(--poll-accent);
+    color: #ffffff;
+    text-shadow: 0 1px 2px rgb(0 0 0 / 0.45);
+  }
+
+  /* Closed state: winner stands out, rest step back */
+  #card.is-closed .opt:not(.is-winner) {
+    opacity: 0.54;
+  }
+  #card.is-closed .opt.is-winner {
+    border-color: var(--poll-accent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--poll-accent) 45%, transparent),
+                0 4px 16px color-mix(in srgb, var(--poll-accent) 26%, transparent);
+  }
+  #card.is-closed .opt.is-winner .opt__fill {
+    background: linear-gradient(
+      90deg,
+      var(--fill-strong) 0%,
+      color-mix(in srgb, var(--poll-accent) 54%, transparent) 100%
+    );
+    border-right-color: var(--poll-accent);
+  }
+  #card.is-closed .opt.is-winner .opt__num {
+    background: var(--poll-accent);
+    color: #ffffff;
+    text-shadow: 0 1px 2px rgb(0 0 0 / 0.45);
+  }
+
+  /* Footer */
+  .foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75em;
+    padding-top: 0.25em;
+    border-top: 1px solid color-mix(in srgb, var(--poll-text) 10%, transparent);
+    font-size: 0.78em;
+    color: var(--muted);
+  }
+  #hint {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #total {
+    flex: none;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* Minimal look: reduced to the essentials — question + timer on one line,
+     and crisp outlined option rows with a slim progress bar underneath. */
+  :root[data-style="minimal"] #card {
+    background: transparent;
+    border-color: transparent;
+    overflow: visible;
+    --muted: rgb(255 255 255 / 0.86);
+  }
+  :root[data-style="minimal"] #rail,
+  :root[data-style="minimal"] .badge,
+  :root[data-style="minimal"] .foot {
+    display: none;
+  }
+  :root[data-style="minimal"] .body {
+    padding: 0.15em 0.25em;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: baseline;
+    column-gap: 0.9em;
+    row-gap: 0.55em;
+  }
+  :root[data-style="minimal"] #question {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  :root[data-style="minimal"] .head {
+    grid-column: 2;
+    grid-row: 1;
+    justify-content: flex-end;
+    font-size: 0.82em;
+  }
+  :root[data-style="minimal"] #options {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    gap: 0.58em;
+  }
+  :root[data-style="minimal"] #card.is-dense #options {
+    gap: 0.42em;
+  }
+  :root[data-style="minimal"] .opt {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    overflow: visible;
+    padding-bottom: 0.48em;
+  }
+  :root[data-style="minimal"] .opt::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 0.3em;
+    border-radius: 999px;
+    background: rgb(0 0 0 / 0.46);
+    box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35), 0 1px 3px rgb(0 0 0 / 0.55);
+  }
+  :root[data-style="minimal"] .opt__fill {
+    top: auto;
+    bottom: 0;
+    height: 0.3em;
+    border-radius: 999px;
+    border-right: none;
+    background: var(--poll-accent);
+    box-shadow: 0 0 6px color-mix(in srgb, var(--poll-accent) 60%, transparent);
+    transition:
+      width 340ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 220ms ease;
+  }
+  :root[data-style="minimal"] .opt:not(.has-votes) .opt__fill {
+    opacity: 0;
+  }
+  :root[data-style="minimal"] .opt__row {
+    padding: 0 0.05em;
+    gap: 0.5em;
+  }
+  :root[data-style="minimal"] #card.is-dense .opt__row {
+    padding: 0 0.05em;
+  }
+  :root[data-style="minimal"] .opt__num {
+    background: transparent;
+    min-width: 1.15em;
+    height: auto;
+    padding: 0;
+    justify-content: flex-start;
+    color: var(--poll-accent);
+    font-size: 0.92em;
+  }
+  :root[data-style="minimal"] .opt.is-leading .opt__num,
+  :root[data-style="minimal"] #card.is-closed .opt.is-winner .opt__num {
+    background: transparent;
+    color: var(--poll-accent);
+    text-shadow: var(--poll-text-shadow);
+  }
+  :root[data-style="minimal"] #card.is-closed .opt.is-winner {
+    box-shadow: none;
+    border-color: transparent;
+  }
+  :root[data-style="minimal"] #card.is-closed .opt.is-winner .opt__fill {
+    height: 0.36em;
+    background: var(--poll-accent);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--poll-accent) 80%, transparent);
+  }
+
+  #status {
+    position: fixed;
+    left: 1.2vmin;
+    bottom: 1.2vmin;
+    font: 600 clamp(12px, 1.5vmin, 18px) system-ui, sans-serif;
+    color: #fff;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.6s;
+  }
+</style>
+</head>
+<body>
+<div id="stage" data-pos="top-right">
+  <section id="card" aria-live="polite">
+    <div id="rail"><div id="rail-fill"></div></div>
+    <div class="body">
+      <div class="head">
+        <span class="badge"><span class="badge__dot"></span><span id="badge-text">Live poll</span></span>
+        <span id="clock"></span>
+      </div>
+      <h1 id="question"></h1>
+      <ol id="options"></ol>
+      <div class="foot">
+        <span id="hint"></span>
+        <span id="total"></span>
+      </div>
+    </div>
+  </section>
+</div>
+<div id="status"></div>
+<script>
+"use strict";
+
+// ---------------------------------------------------------------- settings
+
+const params = new URLSearchParams(location.search);
+const WIDGET = JSON.parse(document.getElementById("widget").textContent);
+
+/** Each setting of the widget block: the URL's value if it's a valid one,
+ *  else the block's default. */
+function settingsFrom(widget, query) {
+  const values = {};
+  for (const s of widget.settings) {
+    const raw = query.get(s.name);
+    let value = s.default;
+    if (raw !== null) {
+      if (s.type === "number") {
+        const v = parseFloat(raw);
+        if (Number.isFinite(v)) value = Math.min(s.max, Math.max(s.min, v));
+      } else if (s.type === "bool") {
+        if (raw === "1" || raw === "true") value = true;
+        else if (raw === "0" || raw === "false") value = false;
+      } else if (s.type === "choice") {
+        if (s.options.includes(raw)) value = raw;
+      } else {
+        value = raw;
+      }
+    }
+    values[s.name] = value;
+  }
+  return values;
+}
+const SETTINGS = settingsFrom(WIDGET, params);
+
+// Served by chat-aggregator (`/widgets/…`), the API and theme CSS live at
+// the same origin, whatever the port. Anywhere else (OBS "Local file" pages
+// come from a made-up `http://absolute`), fall back to the default port.
+const SERVED = location.protocol === "http:" && location.pathname.startsWith("/widgets/");
+
+function defaultWsUrl() {
+  return SERVED ? `ws://${location.host}/api/v1/ws` : "ws://127.0.0.1:7878/api/v1/ws";
+}
+
+/** `#rgb` or `#rrggbb`, else null. The `#` may be left out: in a URL it has
+ *  to be written `%23`, which is easy to get wrong by hand. */
+function hexColor(text) {
+  const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(text.trim());
+  return m ? `#${m[1]}` : null;
+}
+
+const DEMO = params.get("demo") === "1";
+const CONFIG = {
+  wsUrl: params.get("ws") || defaultWsUrl(),
+  demo: DEMO,
+  duration: Math.round(SETTINGS.duration),
+  linger: Math.round(SETTINGS.linger),
+  voteMode: SETTINGS.vote_mode, // "number" or "command"
+  changeVote: SETTINGS.change_vote,
+  subWeight: Math.max(1, Math.round(SETTINGS.sub_weight)),
+  showCounts: SETTINGS.show_counts,
+  commands: SETTINGS.commands, // "mods" or "broadcaster"
+  command: SETTINGS.command.trim().toLowerCase() || "!poll",
+  style: SETTINGS.style, // "theme", "dark", "light", "minimal"
+  accent: hexColor(SETTINGS.accent),
+  position: SETTINGS.position,
+  scale: SETTINGS.scale / 100,
+  font: SETTINGS.font.trim(),
+  keep: SETTINGS.keep && !DEMO,
+};
+
+const bg = params.get("bg");
+if (bg && CSS.supports("color", bg)) {
+  document.documentElement.style.setProperty("background", bg, "important");
+  document.body.style.setProperty("background", bg, "important");
+}
+
+const root = document.documentElement;
+root.dataset.style = CONFIG.style;
+root.style.setProperty("--poll-scale", String(CONFIG.scale));
+if (CONFIG.accent) root.style.setProperty("--accent-override", CONFIG.accent);
+
+// In "theme" style, pull the active chat overlay's stylesheet so the poll
+// inherits its --chat-* colours, corner radius and @font-face rules.
+if (CONFIG.style === "theme" && SERVED) {
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = "../theme/overlay.css";
+  document.head.appendChild(link);
+}
+
+/** `system:<family>` (or a bare family name), or `file:<name>` loaded from
+ *  the server's `/fonts/` endpoint via the FontFace API. */
+function applyFont(raw) {
+  if (!raw) return;
+  const setFamily = (name) => {
+    root.style.setProperty("--font-override", `"${name.replace(/["\\]/g, "\\$&")}"`);
+  };
+  if (raw.startsWith("file:")) {
+    const file = raw.slice(5).trim();
+    if (!file || typeof FontFace === "undefined") return;
+    const family = `chat-font-${file}`;
+    const base = SERVED ? "../fonts/" : "http://127.0.0.1:7878/fonts/";
+    const face = new FontFace(family, `url("${base}${encodeURIComponent(file)}")`);
+    face.load().then((loaded) => {
+      document.fonts.add(loaded);
+      setFamily(family);
+    }).catch(() => {});
+    return;
+  }
+  const family = raw.startsWith("system:") ? raw.slice(7).trim() : raw;
+  if (family) setFamily(family);
+}
+applyFont(CONFIG.font);
+
+// ------------------------------------------------------------------ state
+
+const KEY = `poll:v1:${CONFIG.command}`;
+const MAX_OPTIONS = 8;
+const MAX_QUESTION = 120;
+const MAX_OPTION = 60;
+const MAX_VOTERS = 5000;
+
+const graphemes = "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+
+function clip(text, max) {
+  const clean = text.replace(/\s+/g, " ").trim();
+  const chars = graphemes ? Array.from(graphemes.segment(clean), (g) => g.segment) : Array.from(clean);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : clean;
+}
+
+// Poll shape saved in localStorage:
+//   v         schema version (1)
+//   id        unique id for this poll (rebuilds rows & animations on change)
+//   question  title text
+//   options   array of 2..8 option labels
+//   yesNo     true for shorthand Yes/No polls (enables yes/no/y/n voting)
+//   startedAt Date.now() ms when opened
+//   duration  original duration in ms (0 = untimed, manual close)
+//   endsAt    Date.now() ms when voting closes, or null if untimed
+//   closedAt  Date.now() ms when closed, or null while open
+//   votes     map of `${platform}:${author.id}` -> [optionIndex, weight]
+let poll = null;
+
+function isValidPoll(p) {
+  if (!p || typeof p !== "object" || p.v !== 1) return false;
+  if (typeof p.id !== "string" || typeof p.question !== "string") return false;
+  if (!Array.isArray(p.options) || p.options.length < 2 || p.options.length > MAX_OPTIONS) return false;
+  if (!p.options.every((o) => typeof o === "string")) return false;
+  if (typeof p.yesNo !== "boolean") return false;
+  if (!Number.isSafeInteger(p.startedAt) || !Number.isSafeInteger(p.duration)) return false;
+  if (p.endsAt !== null && !Number.isSafeInteger(p.endsAt)) return false;
+  if (p.closedAt !== null && !Number.isSafeInteger(p.closedAt)) return false;
+  if (!p.votes || typeof p.votes !== "object") return false;
+  return true;
+}
+
+function load() {
+  try {
+    const p = JSON.parse(localStorage.getItem(KEY));
+    if (!isValidPoll(p)) return null;
+    // Sanitize vote entries in case storage was hand-edited.
+    const cleanVotes = {};
+    for (const [k, v] of Object.entries(p.votes)) {
+      if (Array.isArray(v) && Number.isInteger(v[0]) && v[0] >= 0 && v[0] < p.options.length
+          && Number.isInteger(v[1]) && v[1] >= 1 && v[1] <= 5) {
+        cleanVotes[k] = [v[0], v[1]];
+      }
+    }
+    p.votes = cleanVotes;
+    return p;
+  } catch {
+    return null;
+  }
+}
+
+function save(p) {
+  if (!CONFIG.keep) return;
+  try {
+    if (p === null) localStorage.removeItem(KEY);
+    else localStorage.setItem(KEY, JSON.stringify(p));
+  } catch (err) {
+    console.warn("couldn't save the poll:", err);
+  }
+}
+
+/** Whether a closed poll has finished lingering and should be hidden. */
+function isExpiredLinger(p, now) {
+  if (!p || p.closedAt === null || CONFIG.linger <= 0) return false;
+  return now >= p.closedAt + CONFIG.linger * 1000;
+}
+
+/** Auto-closes a timed poll whose deadline passed, and clears one whose
+ *  linger window elapsed. Returns true if state changed. */
+function reconcile(now) {
+  if (!poll) return false;
+  let changed = false;
+  if (poll.closedAt === null && poll.endsAt !== null && now >= poll.endsAt) {
+    poll.closedAt = poll.endsAt;
+    changed = true;
+  }
+  if (isExpiredLinger(poll, now)) {
+    poll = null;
+    changed = true;
+  }
+  if (changed) save(poll);
+  return changed;
+}
+
+function startPoll(question, options, durationSec, yesNo, id) {
+  const now = Date.now();
+  const durMs = Math.max(0, Math.round(durationSec)) * 1000;
+  poll = {
+    v: 1,
+    id: id || `p-${now}-${Math.random().toString(36).slice(2, 7)}`,
+    question: clip(question || "Poll", MAX_QUESTION) || "Poll",
+    options: options.slice(0, MAX_OPTIONS).map((o, i) => clip(o, MAX_OPTION) || `Option ${i + 1}`),
+    yesNo: Boolean(yesNo),
+    startedAt: now,
+    duration: durMs,
+    endsAt: durMs > 0 ? now + durMs : null,
+    closedAt: null,
+    votes: {},
+  };
+  save(poll);
+  render(true);
+}
+
+function closePoll() {
+  const now = Date.now();
+  reconcile(now);
+  if (!poll || poll.closedAt !== null) return;
+  poll.closedAt = now;
+  save(poll);
+  render(true);
+}
+
+function clearPoll() {
+  if (!poll) return;
+  poll = null;
+  save(null);
+  render(true);
+}
+
+function extendPoll(seconds) {
+  const now = Date.now();
+  reconcile(now);
+  if (!poll || poll.closedAt !== null || seconds <= 0) return;
+  const addMs = Math.round(seconds) * 1000;
+  if (poll.endsAt === null) {
+    // Untimed poll given a timer on the fly: start counting down from now.
+    poll.duration = addMs;
+    poll.endsAt = now + addMs;
+  } else {
+    poll.endsAt += addMs;
+    poll.duration = Math.max(poll.duration, poll.endsAt - poll.startedAt);
+  }
+  save(poll);
+  render(true);
+}
+
+function castVote(voterKey, optionIndex, weight) {
+  const now = Date.now();
+  if (reconcile(now)) render(true);
+  if (!poll || poll.closedAt !== null) return;
+  if (optionIndex < 0 || optionIndex >= poll.options.length) return;
+  const existing = poll.votes[voterKey];
+  if (existing) {
+    if (!CONFIG.changeVote || (existing[0] === optionIndex && existing[1] === weight)) return;
+  } else if (Object.keys(poll.votes).length >= MAX_VOTERS) {
+    return;
+  }
+  poll.votes[voterKey] = [optionIndex, weight];
+  save(poll);
+  render(false);
+}
+
+function removeVoter(voterKey) {
+  if (!poll || poll.closedAt !== null) return;
+  if (!Object.prototype.hasOwnProperty.call(poll.votes, voterKey)) return;
+  delete poll.votes[voterKey];
+  save(poll);
+  render(false);
+}
+
+function removePlatformVotes(platform) {
+  if (!poll || poll.closedAt !== null) return;
+  const prefix = `${platform}:`;
+  let removed = false;
+  for (const key of Object.keys(poll.votes)) {
+    if (key.startsWith(prefix)) {
+      delete poll.votes[key];
+      removed = true;
+    }
+  }
+  if (removed) {
+    save(poll);
+    render(false);
+  }
+}
+
+// ----------------------------------------------------------------- render
+
+const stageEl = document.getElementById("stage");
+const cardEl = document.getElementById("card");
+const railEl = document.getElementById("rail");
+const railFillEl = document.getElementById("rail-fill");
+const badgeTextEl = document.getElementById("badge-text");
+const clockEl = document.getElementById("clock");
+const questionEl = document.getElementById("question");
+const optionsEl = document.getElementById("options");
+const hintEl = document.getElementById("hint");
+const totalEl = document.getElementById("total");
+
+stageEl.dataset.pos = CONFIG.position;
+cardEl.classList.toggle("no-counts", !CONFIG.showCounts);
+
+let renderedPollId = null;
+let rowNodes = [];
+let railAnim = null;
+let tickTimer = 0;
+
+function formatClock(totalSeconds) {
+  const t = Math.max(0, totalSeconds);
+  const h = Math.floor(t / 3600);
+  const m = Math.floor(t / 60) % 60;
+  const s = t % 60;
+  const two = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${two(m)}:${two(s)}` : `${m}:${two(s)}`;
+}
+
+function tally(p) {
+  const counts = new Array(p.options.length).fill(0);
+  let total = 0;
+  for (const entry of Object.values(p.votes)) {
+    counts[entry[0]] += entry[1];
+    total += entry[1];
+  }
+  let max = 0;
+  for (const c of counts) if (c > max) max = c;
+  return { counts, total, max };
+}
+
+function rebuildOptions(p) {
+  optionsEl.textContent = "";
+  rowNodes = p.options.map((label, i) => {
+    const li = document.createElement("li");
+    li.className = "opt";
+
+    const fill = document.createElement("div");
+    fill.className = "opt__fill";
+
+    const row = document.createElement("div");
+    row.className = "opt__row";
+
+    const num = document.createElement("span");
+    num.className = "opt__num";
+    num.textContent = String(i + 1);
+
+    const text = document.createElement("span");
+    text.className = "opt__label";
+    text.textContent = label;
+
+    const stats = document.createElement("span");
+    stats.className = "opt__stats";
+
+    const pct = document.createElement("span");
+    pct.className = "opt__pct";
+    pct.textContent = "0%";
+
+    const cnt = document.createElement("span");
+    cnt.className = "opt__cnt";
+    cnt.textContent = "0";
+
+    stats.append(pct, cnt);
+    row.append(num, text, stats);
+    li.append(fill, row);
+    optionsEl.appendChild(li);
+    return { li, fill, num, pct, cnt };
+  });
+}
+
+function syncRail(p, now) {
+  railAnim?.cancel();
+  railAnim = null;
+  if (!p || p.endsAt === null) {
+    railEl.classList.add("is-hidden");
+    return;
+  }
+  railEl.classList.remove("is-hidden");
+  if (p.closedAt !== null) {
+    railFillEl.style.transform = "scaleX(0)";
+    return;
+  }
+  const rem = Math.max(0, p.endsAt - now);
+  const total = Math.max(1, p.duration);
+  const frac = Math.min(1, rem / total);
+  railFillEl.style.transform = `scaleX(${frac})`;
+  if (rem > 0) {
+    railAnim = railFillEl.animate(
+      [{ transform: `scaleX(${frac})` }, { transform: "scaleX(0)" }],
+      { duration: rem, easing: "linear", fill: "forwards" },
+    );
+  }
+}
+
+function voteHint(p) {
+  const n = p.options.length;
+  let base;
+  if (CONFIG.voteMode === "command") {
+    base = p.yesNo ? "Vote: !vote 1–2 or !vote y / n" : `Vote: !vote 1–${n}`;
+  } else {
+    base = p.yesNo ? "Vote: 1–2 or yes / no" : `Vote: 1–${n}`;
+  }
+  if (CONFIG.subWeight > 1) base += ` · Subs ×${CONFIG.subWeight}`;
+  return base;
+}
+
+/** Updates the DOM and schedules the next clock/close/linger tick.
+ *  `structural` is true on poll start/close/extend/clear (re-syncs the rail). */
+function render(structural) {
+  clearTimeout(tickTimer);
+  const now = Date.now();
+  reconcile(now);
+
+  if (!poll) {
+    cardEl.classList.remove("is-visible", "is-closed", "is-urgent");
+    renderedPollId = null;
+    railAnim?.cancel();
+    railAnim = null;
+    return;
+  }
+
+  const isNew = poll.id !== renderedPollId;
+  if (isNew) {
+    renderedPollId = poll.id;
+    questionEl.textContent = poll.question;
+    rebuildOptions(poll);
+    cardEl.classList.toggle("is-dense", poll.options.length >= 6);
+  }
+
+  const closed = poll.closedAt !== null;
+  const { counts, total, max } = tally(poll);
+  const winners = [];
+  if (max > 0) {
+    counts.forEach((c, i) => {
+      if (c === max) winners.push(i);
+    });
+  }
+
+  const remMs = !closed && poll.endsAt !== null ? Math.max(0, poll.endsAt - now) : 0;
+  const remSec = Math.ceil(remMs / 1000);
+  const urgent = !closed && poll.endsAt !== null && remSec > 0 && remSec <= 10;
+
+  cardEl.classList.toggle("is-closed", closed);
+  cardEl.classList.toggle("is-urgent", urgent);
+  cardEl.classList.add("is-visible");
+
+  if (closed) {
+    if (winners.length === 0) badgeTextEl.textContent = "Poll closed";
+    else if (winners.length === 1) badgeTextEl.textContent = "Winner";
+    else badgeTextEl.textContent = "Tie";
+    clockEl.textContent = "Ended";
+  } else {
+    badgeTextEl.textContent = "Live poll";
+    clockEl.textContent = poll.endsAt !== null ? formatClock(remSec) : "Open";
+  }
+
+  for (let i = 0; i < rowNodes.length; i++) {
+    const node = rowNodes[i];
+    const count = counts[i];
+    const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+    const isTop = max > 0 && count === max;
+
+    node.fill.style.width = `${pct}%`;
+    node.pct.textContent = `${pct}%`;
+    node.cnt.textContent = String(count);
+    node.num.textContent = closed && isTop ? "★" : String(i + 1);
+    node.li.classList.toggle("has-votes", count > 0);
+    node.li.classList.toggle("is-leading", !closed && isTop);
+    node.li.classList.toggle("is-winner", closed && isTop);
+  }
+
+  if (closed) {
+    if (winners.length === 0) {
+      hintEl.textContent = "No votes cast";
+    } else if (winners.length === 1) {
+      hintEl.textContent = `Winner: ${poll.options[winners[0]]}`;
+    } else {
+      hintEl.textContent = `Tie: ${winners.map((i) => poll.options[i]).join(" · ")}`;
+    }
+  } else {
+    hintEl.textContent = voteHint(poll);
+  }
+  totalEl.textContent = total === 1 ? "1 vote" : `${total} votes`;
+
+  if (isNew || structural) {
+    syncRail(poll, now);
+    if (closed && winners.length > 0) {
+      for (const i of winners) {
+        rowNodes[i].li.animate(
+          [{ transform: "scale(1)" }, { transform: "scale(1.022)" }, { transform: "scale(1)" }],
+          { duration: 420, easing: "ease-out" },
+        );
+      }
+    }
+  }
+
+  // Schedule next wake-up: next second boundary while counting down, or
+  // exact linger expiry after closing.
+  if (!closed && poll.endsAt !== null) {
+    const into = remMs % 1000;
+    tickTimer = setTimeout(() => render(false), (into || 1000) + 15);
+  } else if (closed && CONFIG.linger > 0) {
+    const hideIn = poll.closedAt + CONFIG.linger * 1000 - now;
+    if (hideIn > 0) tickTimer = setTimeout(() => render(true), hideIn + 15);
+  }
+}
+
+// ------------------------------------------------------------------- chat
+
+/** Badges are the platform's, not anything a chatter types: Twitch, Picarto
+ *  and RPlay call the channel's owner `broadcaster`, YouTube `owner`. */
+function mayCommand(author) {
+  const badges = Array.isArray(author?.badges) ? author.badges : [];
+  if (badges.includes("broadcaster") || badges.includes("owner")) return true;
+  return CONFIG.commands === "mods"
+    && (badges.includes("moderator") || badges.includes("lead_moderator"));
+}
+
+function isSubscriber(author) {
+  const badges = Array.isArray(author?.badges) ? author.badges : [];
+  return badges.includes("subscriber") || badges.includes("founder") || badges.includes("member");
+}
+
+/** Parses an explicit-unit duration like `90s`, `2m`, `1m30s`, `1h`, or `0s`.
+ *  Requires at least one unit letter so questions starting with a year
+ *  ("2026 GOTY?") aren't mistaken for a timer. Returns null if not a duration. */
+function parseUnitDuration(token) {
+  const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/i.exec(token);
+  if (!m || (!m[1] && !m[2] && !m[3])) return null;
+  const sec = Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0);
+  return Math.min(sec, 3600);
+}
+
+/** Parses `!poll add <time>`: accepts `30s`, `2m`, `1m30s`, or a plain number
+ *  as seconds. Returns 0 if invalid. */
+function parseAddDuration(text) {
+  const clean = text.replace(/\s+/g, "").toLowerCase();
+  if (!clean) return 0;
+  if (/^\d+$/.test(clean)) return Math.min(Number(clean), 3600);
+  return parseUnitDuration(clean) ?? 0;
+}
+
+/** Handles `!poll …` commands from authorised users. Returns true if the
+ *  message was a command (handled or not), so it won't also be read as a vote. */
+function handleCommand(event) {
+  if (typeof event.text !== "string") return false;
+  const trimmed = event.text.trim();
+  const firstSpace = trimmed.search(/\s/);
+  const head = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
+  if (head !== CONFIG.command) return false;
+  if (!mayCommand(event.author)) return true;
+
+  const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace).trim();
+  if (!rest) return true;
+
+  // Subcommands (only when there's no `|` separating poll options).
+  if (!rest.includes("|")) {
+    const parts = rest.split(/\s+/);
+    const verb = parts[0].toLowerCase();
+    if (parts.length === 1 && (verb === "close" || verb === "end" || verb === "stop")) {
+      closePoll();
+      return true;
+    }
+    if (parts.length === 1 && (verb === "clear" || verb === "hide" || verb === "cancel")) {
+      clearPoll();
+      return true;
+    }
+    if (verb === "add" || verb === "extend") {
+      const sec = parseAddDuration(parts.slice(1).join(""));
+      if (sec > 0) extendPoll(sec);
+      return true;
+    }
+  }
+
+  // Starting a poll: optional leading duration (`!poll 90s Question? | A | B`).
+  let durationSec = CONFIG.duration;
+  let spec = rest;
+  const sp = rest.search(/\s/);
+  if (sp !== -1) {
+    const maybeDur = parseUnitDuration(rest.slice(0, sp));
+    if (maybeDur !== null) {
+      durationSec = maybeDur;
+      spec = rest.slice(sp).trim();
+    }
+  }
+  if (!spec) return true;
+
+  const segments = spec.split("|").map((s) => s.trim());
+  if (segments.length === 1) {
+    // Shorthand Yes/No poll: `!poll Fight the boss now?`
+    startPoll(segments[0], ["Yes", "No"], durationSec, true, `${event.platform}:${event.id}`);
+    return true;
+  }
+
+  const question = segments[0] || "Poll";
+  const options = segments.slice(1).filter(Boolean).slice(0, MAX_OPTIONS);
+  if (options.length >= 2) {
+    startPoll(question, options, durationSec, false, `${event.platform}:${event.id}`);
+  }
+  return true;
+}
+
+/** Matches a chat message to a 0-based option index, or null if not a vote. */
+function parseVote(text, activePoll) {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 32) return null;
+  const n = activePoll.options.length;
+
+  const matchArg = (arg) => {
+    const numMatch = /^[#!]?([1-8])[.!)]*$/.exec(arg);
+    if (numMatch) {
+      const idx = Number(numMatch[1]);
+      return idx >= 1 && idx <= n ? idx - 1 : null;
+    }
+    if (activePoll.yesNo) {
+      const yn = /^(yes|y|no|n)[.!]*$/i.exec(arg);
+      if (yn) {
+        const w = yn[1].toLowerCase();
+        return w === "yes" || w === "y" ? 0 : 1;
+      }
+    }
+    return null;
+  };
+
+  // `!vote <choice>` works in both number and command modes.
+  const cmdMatch = /^!vote\s+(.+)$/i.exec(trimmed);
+  if (cmdMatch) return matchArg(cmdMatch[1].trim());
+
+  if (CONFIG.voteMode === "command") return null;
+  return matchArg(trimmed);
+}
+
+function onChatEvent(event) {
+  if (!event || typeof event !== "object") return;
+  if (event.type === "clear_user" && typeof event.user_id === "string") {
+    return removeVoter(`${event.platform}:${event.user_id}`);
+  }
+  if (event.type === "clear_all" && typeof event.platform === "string") {
+    return removePlatformVotes(event.platform);
+  }
+  if (event.type !== "message" || !event.kind || typeof event.text !== "string") return;
+
+  // Poll commands come from normal text messages.
+  if (event.kind.type === "text" && handleCommand(event)) return;
+
+  // Ignore non-text events (no paid votes, subs, raids, etc.).
+  if (event.kind.type !== "text") return;
+  if (!poll || poll.closedAt !== null) return;
+
+  const choice = parseVote(event.text, poll);
+  if (choice === null) return;
+
+  const authorId = event.author?.id || event.author?.name || "";
+  if (!authorId) return;
+  const voterKey = `${event.platform}:${authorId}`;
+  const weight = CONFIG.subWeight > 1 && isSubscriber(event.author) ? CONFIG.subWeight : 1;
+  castVote(voterKey, choice, weight);
+}
+
+// -------------------------------------------------------------- websocket
+
+const statusEl = document.getElementById("status");
+let statusTimer = 0;
+function setStatus(text, ms = 4000) {
+  statusEl.textContent = text;
+  statusEl.style.opacity = "0.85";
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => (statusEl.style.opacity = "0"), ms);
+}
+
+let connected = null;
+let retryMs = 1000;
+function connect() {
+  let ws;
+  try {
+    ws = new WebSocket(CONFIG.wsUrl);
+  } catch {
+    return setStatus(`💬 not a WebSocket address: ${CONFIG.wsUrl}`);
+  }
+  ws.onopen = () => {
+    retryMs = 1000;
+    connected = true;
+    setStatus("💬 connected to chat");
+  };
+  ws.onmessage = (frame) => {
+    try {
+      onChatEvent(JSON.parse(frame.data));
+    } catch (err) {
+      console.warn("ignored an event:", err);
+    }
+  };
+  ws.onclose = () => {
+    if (connected !== false) setStatus("💬 waiting for chat… (is the JSON API switched on?)");
+    connected = false;
+    setTimeout(connect, retryMs);
+    retryMs = Math.min(retryMs * 1.5, 10000);
+  };
+}
+
+// --------------------------------------------------------------- testing
+
+let demoId = 0;
+const DEMO_PLATFORMS = ["twitch", "youtube", "picarto", "rplay"];
+
+function demoMessage(platform, authorId, text, badges = []) {
+  onChatEvent({
+    type: "message",
+    id: `demo-${demoId++}`,
+    platform,
+    author: { id: authorId, name: authorId, badges },
+    text,
+    emotes: [],
+    kind: { type: "text" },
+  });
+}
+
+const asBroadcaster = (what) => demoMessage("twitch", "host-1", `${CONFIG.command} ${what}`, ["broadcaster"]);
+
+function demoRandomVote() {
+  if (!poll || poll.closedAt !== null) return;
+  const platform = DEMO_PLATFORMS[Math.floor(Math.random() * DEMO_PLATFORMS.length)];
+  const viewer = `viewer-${Math.floor(Math.random() * 400)}`;
+  const isSub = Math.random() < 0.25;
+  const choice = Math.floor(Math.random() * poll.options.length) + 1;
+  let text = CONFIG.voteMode === "command" ? `!vote ${choice}` : String(choice);
+  if (poll.yesNo && Math.random() < 0.5) {
+    const word = choice === 1 ? (Math.random() < 0.5 ? "yes" : "y") : (Math.random() < 0.5 ? "no" : "n");
+    text = CONFIG.voteMode === "command" ? `!vote ${word}` : word;
+  }
+  demoMessage(platform, viewer, text, isSub ? ["subscriber"] : []);
+}
+
+const KEYS = {
+  "1": () => asBroadcaster("What should we play next? | Hades II | Hollow Knight | Celeste | Balatro"),
+  "2": () => asBroadcaster("Should we fight the secret boss right now?"),
+  "3": () => asBroadcaster("Pick a karaoke song! | Idol | Unravel | Cruel Angel's Thesis | Racing Into the Night | Gurenge | Kick Back | Bling-Bang-Bang-Born | Fly Me to the Moon"),
+  v: () => demoRandomVote(),
+  b: () => { for (let i = 0; i < 15; i++) demoRandomVote(); },
+  "+": () => asBroadcaster("add 30s"),
+  "=": () => asBroadcaster("add 30s"),
+  c: () => asBroadcaster("close"),
+  x: () => asBroadcaster("clear"),
+};
+
+if (CONFIG.demo) {
+  window.addEventListener("keydown", (e) => {
+    if (!e.repeat) KEYS[e.key.toLowerCase()]?.();
+  });
+}
+
+// ------------------------------------------------------------------- start
+
+window.addEventListener("storage", (e) => {
+  if (!CONFIG.keep || e.key !== KEY) return;
+  poll = load();
+  render(true);
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) render(true);
+});
+
+if (CONFIG.demo) {
+  KEYS["1"]();
+  KEYS.b();
+  setStatus("Demo: 1/2/3 start · V/B vote · + extend · C close · X clear", 7000);
+} else {
+  if (CONFIG.keep) poll = load();
+  render(true);
+  connect();
+}
+</script>
+</body>
+</html>

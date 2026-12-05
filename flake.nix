@@ -49,9 +49,10 @@
               ./.cargo
               ./crates
               # The built-in widgets (chat-server includes them).
-              ./examples/live-emoji.html
-              ./examples/danmaku.html
-              ./examples/timer.html
+              ./widgets/live-emoji.html
+              ./widgets/danmaku.html
+              ./widgets/timer.html
+              ./widgets/poll.html
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;

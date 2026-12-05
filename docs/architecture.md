@@ -468,7 +468,7 @@ every field is an `Arc` or a small handle around one).
 | `/events` | Server-Sent Events: history, then live chat as rendered HTML |
 | `/avatar/<key>` | a chatter's profile picture, downloaded once for all overlays |
 | `/api/v1/ws` | WebSocket: live events as JSON (off by default) |
-| `/widgets/<name>` | a widget: a page that reads the JSON API (built in: `live-emoji`, `danmaku`, `timer`) |
+| `/widgets/<name>` | a widget: a page that reads the JSON API (built in: `live-emoji`, `danmaku`, `timer`, `poll`) |
 
 - **SSE for the overlay, WebSocket for the API.** SSE is one-way, built into
   every browser and reconnects by itself: ideal for a page that only
@@ -524,8 +524,8 @@ every field is an `Arc` or a small handle around one).
   registered, so the route can't be used to make the server fetch other
   addresses. The JSON API keeps the platform's own URL.
 - **Widgets** (`widgets.rs`) are single HTML files that read the JSON API
-  and show chat their own way (`examples/live-emoji.html`,
-  `examples/danmaku.html` and `examples/timer.html` are built in,
+  and show chat their own way (`widgets/live-emoji.html`,
+  `widgets/danmaku.html`, `widgets/timer.html` and `widgets/poll.html` are built in,
   compiled into the binary with `include_str!`). A widget keeps its own
   state, if any, in the page's `localStorage` (the Timer: where it is,
   so it survives OBS reloading it); the server knows nothing of it.

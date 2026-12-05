@@ -5,7 +5,7 @@ source: emotes rising up the screen, a counter, a mini game. It gets the
 chat from chat-aggregator's [JSON API](api.md), and chat-aggregator serves
 it, so its settings can be picked in the app and travel in its URL.
 
-Three widgets come with the app:
+Four widgets come with the app:
 
 - **Live Emoji**: every emote and emoji sent in chat floats up from the
   bottom of the screen and fades away, in a lively "party" mood or a calm
@@ -24,6 +24,11 @@ Three widgets come with the app:
   when OBS reloads it. You control it from chat (`!timer pause`), and
   donations and subs can make a countdown longer, as for a subathon. See
   [The Timer](#the-timer) below.
+- **Poll**: a live poll across every connected chat. Start one from chat
+  with `!poll Question? | Option 1 | Option 2` (2–8 options, or
+  `!poll Question?` for Yes/No), and viewers on every platform vote with
+  `1`–`8` (or `yes`/`no`/`y`/`n`). Matches your active chat theme by
+  default. See [The Poll](#the-poll) below.
 
 ## Using a widget
 
@@ -137,6 +142,42 @@ set to shut down when hidden) aren't counted.
 
 Commands and donations need the JSON API switched on; without it, it's a
 plain timer.
+
+## The Poll
+
+A live poll that counts votes from every connected chat together (Twitch,
+YouTube, Picarto and RPlay). While no poll is running, the page is
+completely transparent, so you can leave the browser source switched on
+all stream.
+
+**Chat commands.** You and your moderators can run polls by default (or
+switch **Who can run polls** to `broadcaster` for yourself only; **Command
+word** changes `!poll` to anything else):
+
+| command | does |
+|---------|------|
+| `!poll Next game? \| Hades \| Celeste` | starts a poll with 2 to 8 options |
+| `!poll 90s Next game? \| Hades \| Celeste` | starts with a custom timer (`30s`, `2m`, `1m30s`, or `0s` for no limit) |
+| `!poll Fight the boss now?` | starts a quick **Yes** / **No** poll (no `\|` separator) |
+| `!poll add 30s` | adds time to an active poll (`!poll extend` works too) |
+| `!poll close` | closes voting early and highlights the winner (`end` / `stop` work too) |
+| `!poll clear` | hides the poll immediately (`hide` / `cancel` work too) |
+
+**How chat votes.** In the default `number` mode, viewers type `1`–`8`
+(or `#1`, `!1`, `!vote 1`, plus `yes`/`no`/`y`/`n` on Yes/No polls); in
+`command` mode, votes must start with `!vote`. Each viewer gets one vote
+across all platforms, can switch their vote before the poll closes
+(**Allow changing vote**), and has their vote retracted if a moderator
+bans or times them out. **Sub / member vote weight** is `1` (off) by
+default and can be raised up to `5x` for subscribers and members.
+
+**Matching your chat theme.** With **Look** set to `theme` (the default),
+the poll loads your active overlay theme's colours, corner rounding and
+font (refresh the OBS browser source after switching chat themes). Pick
+`dark`, `light` or `minimal` for a standalone style, or set **Accent
+colour** / **Font** to override just those.
+
+Needs the JSON API switched on.
 
 ## Writing a widget
 

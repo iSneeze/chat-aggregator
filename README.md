@@ -27,8 +27,9 @@ Website and guides: <https://isneeze.github.io/chat-aggregator/>
   Warudo; a big Super Chat puts a voice filter on your mic in OBS for 30
   seconds.
 - **Widgets.** Other ways to show chat, like every emote floating up the
-  screen, or chat flying across it danmaku-style. And a timer you control
-  from chat, which donations can make longer.
+  screen, or chat flying across it danmaku-style. Plus a timer you control
+  from chat (which donations can make longer) and a live cross-platform
+  poll across all your chats.
 - **A feed for your own tools.** Games and bots can receive the merged
   chat as it happens.
 - **Stays on your computer.** No account with us, and no server of ours in

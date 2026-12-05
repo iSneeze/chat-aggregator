@@ -252,10 +252,11 @@ static BUILTIN: LazyLock<Vec<Widget>> = LazyLock::new(|| {
     [
         (
             "live-emoji",
-            include_str!("../../../examples/live-emoji.html"),
+            include_str!("../../../widgets/live-emoji.html"),
         ),
-        ("danmaku", include_str!("../../../examples/danmaku.html")),
-        ("timer", include_str!("../../../examples/timer.html")),
+        ("danmaku", include_str!("../../../widgets/danmaku.html")),
+        ("timer", include_str!("../../../widgets/timer.html")),
+        ("poll", include_str!("../../../widgets/poll.html")),
     ]
     .into_iter()
     .map(|(name, page)| Widget::from_page(name, page).expect("built-in widgets are valid"))
@@ -1345,7 +1346,7 @@ mod tests {
         let resp = get("live-emoji").await.unwrap();
         assert_eq!(
             resp.text().await.unwrap(),
-            include_str!("../../../examples/live-emoji.html")
+            include_str!("../../../widgets/live-emoji.html")
         );
 
         for path in ["missing", "..%2Foutside", "mine.html"] {
