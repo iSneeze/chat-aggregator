@@ -731,7 +731,7 @@ impl SettingsWindow {
                              read from YouTube's own chat page (no login). Remembered \
                              per channel in the settings folder.",
                         ),
-                    SettingItem::new("7TV emotes", seventv.default_value(true)).description(
+                    SettingItem::new("7TV emotes", seventv.default_value(false)).description(
                         "Shows 7TV global and channel emotes on Twitch and YouTube \
                          (fetched from 7tv.app, no login).",
                     ),
