@@ -215,8 +215,16 @@ The terminal shows the same status lights per source.
 - Current usage: **APIs & Services → Enabled APIs & services → YouTube
   Data API v3 → Quotas & System Limits**. The daily quota resets at
   **midnight Pacific time** (09:00 in Central Europe).
-- When it's used up, the YouTube source turns red with *"YouTube quota used
-  up for today; resuming at …"* and continues by itself after the reset.
+- When it's used up, chat-aggregator automatically falls back to reading
+  YouTube's web chat (InnerTube, no login) so your chat keeps flowing until
+  midnight Pacific time (yellow light: *"YouTube quota used up; using web
+  chat fallback until …"*), then switches back to the official API on its
+  own. Because web chat is logged out and unofficial, it cannot read
+  members-only streams (and can only discover *public* streams if quota was
+  already gone before connecting). You can switch it off under **⚙ Settings
+  → Connection → YouTube web chat fallback** (or `web_chat_fallback = false`
+  under `[youtube]` in `config.toml`), in which case the source turns red
+  and waits for the reset.
 - If you stream more than ~5 hours a day, request more quota for free via
   YouTube's [quota extension and compliance
   audit](https://developers.google.com/youtube/v3/guides/quota_and_compliance_audits).

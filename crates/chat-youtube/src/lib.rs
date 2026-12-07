@@ -45,6 +45,7 @@ mod pb;
 mod quota;
 mod resolver;
 pub mod web_chat;
+mod web_chat_convert;
 
 use emoji_cache::{BroadcastEmojis, EmojiCache, MemberBadgeCache};
 use oauth::TokenProvider;
@@ -110,7 +111,12 @@ pub enum YouTubeTarget {
     Video { id: String, auth: Auth },
     /// Watch the logged-in creator's own current/next broadcast (sees
     /// unlisted and members-only streams).
-    OwnBroadcast { login: TokenProvider },
+    OwnBroadcast {
+        login: TokenProvider,
+        /// Channel id (`UC…`) if known; lets web-chat fallback discover a
+        /// public live broadcast when daily API quota is already exhausted.
+        channel_id: Option<String>,
+    },
 }
 
 impl YouTubeTarget {
@@ -120,7 +126,7 @@ impl YouTubeTarget {
     async fn header(&self) -> anyhow::Result<(&'static str, String)> {
         match self {
             YouTubeTarget::Video { auth, .. } => auth.header().await,
-            YouTubeTarget::OwnBroadcast { login } => resolver::bearer(login).await,
+            YouTubeTarget::OwnBroadcast { login, .. } => resolver::bearer(login).await,
         }
     }
 }
@@ -149,6 +155,10 @@ pub struct YouTubeSource {
     /// Learn custom emoji from YouTube's web chat while reading a
     /// broadcast (see `web_chat`).
     pub learn_emojis: bool,
+    /// Fall back to YouTube's unofficial web chat (InnerTube, no login) when
+    /// the official Data API daily quota runs out, returning to the official
+    /// API once the quota resets at midnight Pacific time.
+    pub web_chat_fallback: bool,
     /// Fetch 7TV global and channel emotes from `api.7tv.app` (no login).
     pub seventv: bool,
     /// Optional sink notified with this broadcast's loaded 7TV emotes (used by
@@ -170,6 +180,10 @@ impl ChatSource for YouTubeSource {
         // every resolve instead of a fresh TLS handshake per call.
         let http = rest_client();
         let mut first_scan = true;
+        // When returning from InnerTube fallback to the official API on the
+        // same broadcast, skip replayed gRPC messages at or before the latest
+        // message already delivered via InnerTube.
+        let mut resume_cutoff: Option<(String, jiff::Timestamp)> = None;
 
         // `outer`: resolve a broadcast, attach, and — for OwnBroadcast —
         // come back here to scan for the next one once it ends.
@@ -186,10 +200,24 @@ impl ChatSource for YouTubeSource {
                     tokio::time::sleep(POLL_IDLE).await;
                     continue 'outer;
                 }
-                // Every call fails until the daily reset: wait for it
-                // instead of ending the source.
+                // Every call fails until the daily reset: switch to web-chat
+                // fallback if enabled, otherwise wait for the reset.
                 Err(e) if chat_core::has_error::<QuotaExhausted>(&e) => {
-                    quota::wait_for_reset(&format!("{e:#}"), &activity).await;
+                    let detail = format!("{e:#}");
+                    if self.web_chat_fallback {
+                        match self
+                            .run_quota_fallback_from_resolve(&http, &detail, &tx, &activity)
+                            .await
+                        {
+                            ResolveFallback::ResumeOfficial { cutoff } => {
+                                resume_cutoff = cutoff;
+                                first_scan = true;
+                                continue 'outer;
+                            }
+                            ResolveFallback::Finished => return Ok(()),
+                        }
+                    }
+                    quota::wait_for_reset(&detail, &activity).await;
                     continue 'outer;
                 }
                 Err(e) => return Err(e),
@@ -238,49 +266,7 @@ impl ChatSource for YouTubeSource {
                 .learn_emojis
                 .then(|| web_chat::Reader::start(http.clone(), stream.video_id.clone()));
             let mut emojis = self.broadcast_emojis(stream.channel_id.as_deref(), reader);
-            let seventv = Arc::new(RwLock::new(SevenTvEmotes::default()));
-            let _seventv_task = self.seventv.then(|| {
-                let channel_id = stream.channel_id.clone();
-                let seventv = Arc::clone(&seventv);
-                let on_seventv = self.on_seventv.clone();
-                AbortOnDropHandle::new(tokio::spawn(async move {
-                    match channel_id {
-                        Some(id) => {
-                            match chat_7tv::fetch_for_channel(SevenTvPlatform::YouTube, &id).await {
-                                Ok(set) => {
-                                    debug!(
-                                        channel_id = id,
-                                        emote_set_id = ?set.emote_set_id,
-                                        count = set.emotes.len(),
-                                        "loaded 7TV emotes for YouTube channel"
-                                    );
-                                    if let Ok(mut guard) = seventv.write() {
-                                        *guard = set.emotes.clone();
-                                    }
-                                    if let Some(sink) = on_seventv {
-                                        sink(set.emotes);
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!(channel_id = id, "couldn't load 7TV emotes: {e:#}");
-                                }
-                            }
-                        }
-                        None => match chat_7tv::fetch_global_only().await {
-                            Ok(global) => {
-                                debug!(count = global.len(), "loaded 7TV global emotes");
-                                if let Ok(mut guard) = seventv.write() {
-                                    *guard = global.clone();
-                                }
-                                if let Some(sink) = on_seventv {
-                                    sink(global);
-                                }
-                            }
-                            Err(e) => warn!("couldn't load 7TV global emotes: {e:#}"),
-                        },
-                    }
-                }))
-            });
+            let (seventv, _seventv_task) = self.spawn_seventv(stream.channel_id.clone());
 
             // --- Attach phase: per-broadcast reconnect state ---
             // Reset per outer iteration: a page_token or dedupe set from
@@ -288,6 +274,11 @@ impl ChatSource for YouTubeSource {
             let mut page_token: Option<String> = None;
             let mut dedupe = BoundedIdSet::new(2048);
             let mut backoff = FIRST_RECONNECT_BACKOFF;
+            let handback_cutoff = resume_cutoff
+                .take()
+                .filter(|(vid, _)| *vid == stream.video_id)
+                .map(|(_, ts)| ts);
+            let mut last_message_at: Option<jiff::Timestamp> = handback_cutoff;
 
             'inner: loop {
                 let mut request = Request::new(LiveChatMessageListRequest {
@@ -317,6 +308,8 @@ impl ChatSource for YouTubeSource {
                     &tx,
                     &activity,
                     STALL_TIMEOUT,
+                    handback_cutoff,
+                    &mut last_message_at,
                 )
                 .await
                 {
@@ -361,6 +354,69 @@ impl ChatSource for YouTubeSource {
                     }
                     Err(status) => match on_error(&status, is_own_broadcast) {
                         OnError::WaitForQuota => {
+                            if self.web_chat_fallback {
+                                // Stop the passive emoji learner so we don't
+                                // poll `get_live_chat` twice; fallback keeps
+                                // updating `emojis` directly.
+                                emojis.stop_reader();
+                                let deadline = quota::ResetDeadline::from_now();
+                                let handoff_cutoff =
+                                    last_message_at.or_else(|| Some(jiff::Timestamp::now()));
+                                warn!(
+                                    video_id = %stream.video_id,
+                                    resume_at = %deadline.label,
+                                    "YouTube API quota used up mid-stream ({}); switching to web chat fallback until {}",
+                                    status.message(),
+                                    deadline.label,
+                                );
+                                match web_chat::run_fallback(
+                                    &http,
+                                    &stream.video_id,
+                                    Some(&deadline),
+                                    handoff_cutoff,
+                                    &mut emojis,
+                                    &seventv,
+                                    &tx,
+                                    &activity,
+                                )
+                                .await
+                                {
+                                    web_chat::FallbackEnd::ResetReached { last_message_at } => {
+                                        info!(
+                                            video_id = %stream.video_id,
+                                            "YouTube daily quota reset reached; returning to official API"
+                                        );
+                                        resume_cutoff = last_message_at
+                                            .map(|ts| (stream.video_id.clone(), ts));
+                                        first_scan = true;
+                                        continue 'outer;
+                                    }
+                                    web_chat::FallbackEnd::ReceiverGone => return Ok(()),
+                                    web_chat::FallbackEnd::BroadcastEnded => {
+                                        if is_own_broadcast {
+                                            broadcast_ended(&activity).await;
+                                            first_scan = true;
+                                            break 'inner;
+                                        }
+                                        info!("stream offline during web chat fallback, done");
+                                        return Ok(());
+                                    }
+                                    web_chat::FallbackEnd::Unavailable => {
+                                        quota::wait_until_deadline(
+                                            &deadline,
+                                            format!(
+                                                "YouTube quota used up; web chat fallback unavailable (members-only or chat off); resuming at {}",
+                                                deadline.label
+                                            ),
+                                            status.message(),
+                                            &activity,
+                                        )
+                                        .await;
+                                        first_scan = true;
+                                        continue 'outer;
+                                    }
+                                }
+                            }
                             quota::wait_for_reset(status.message(), &activity).await;
                             // Hours may have passed: find the broadcast anew.
                             first_scan = true;
@@ -414,10 +470,186 @@ impl YouTubeSource {
             YouTubeTarget::Video { id, auth } => {
                 Ok(Some(resolver::resolve_video(http, auth, id).await?))
             }
-            YouTubeTarget::OwnBroadcast { login } => {
+            YouTubeTarget::OwnBroadcast { login, .. } => {
                 let resolved = resolver::resolve_own_broadcast(http, login, *first_scan).await?;
                 *first_scan = false;
                 Ok(resolved)
+            }
+        }
+    }
+
+    /// Spawns the optional background 7TV emote fetch for `channel_id`.
+    fn spawn_seventv(
+        &self,
+        channel_id: Option<String>,
+    ) -> (Arc<RwLock<SevenTvEmotes>>, Option<AbortOnDropHandle<()>>) {
+        let seventv = Arc::new(RwLock::new(SevenTvEmotes::default()));
+        let task = self.seventv.then(|| {
+            let seventv = Arc::clone(&seventv);
+            let on_seventv = self.on_seventv.clone();
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                match channel_id {
+                    Some(id) => {
+                        match chat_7tv::fetch_for_channel(SevenTvPlatform::YouTube, &id).await {
+                            Ok(set) => {
+                                debug!(
+                                    channel_id = id,
+                                    emote_set_id = ?set.emote_set_id,
+                                    count = set.emotes.len(),
+                                    "loaded 7TV emotes for YouTube channel"
+                                );
+                                if let Ok(mut guard) = seventv.write() {
+                                    *guard = set.emotes.clone();
+                                }
+                                if let Some(sink) = on_seventv {
+                                    sink(set.emotes);
+                                }
+                            }
+                            Err(e) => {
+                                warn!(channel_id = id, "couldn't load 7TV emotes: {e:#}");
+                            }
+                        }
+                    }
+                    None => match chat_7tv::fetch_global_only().await {
+                        Ok(global) => {
+                            debug!(count = global.len(), "loaded 7TV global emotes");
+                            if let Ok(mut guard) = seventv.write() {
+                                *guard = global.clone();
+                            }
+                            if let Some(sink) = on_seventv {
+                                sink(global);
+                            }
+                        }
+                        Err(e) => warn!("couldn't load 7TV global emotes: {e:#}"),
+                    },
+                }
+            }))
+        });
+        (seventv, task)
+    }
+
+    /// Handles quota exhaustion encountered during the REST resolve phase when
+    /// `web_chat_fallback` is enabled: attaches directly for `Video`, or polls
+    /// `/channel/<id>/live` for public streams on `OwnBroadcast`, returning
+    /// once the daily quota resets or the one-shot target finishes.
+    async fn run_quota_fallback_from_resolve(
+        &self,
+        http: &reqwest::Client,
+        detail: &str,
+        tx: &mpsc::Sender<ChatEvent>,
+        activity: &Reporter,
+    ) -> ResolveFallback {
+        let is_own_broadcast = matches!(self.target, YouTubeTarget::OwnBroadcast { .. });
+        let deadline = quota::ResetDeadline::from_now();
+        warn!(
+            resume_at = %deadline.label,
+            "YouTube API quota used up ({detail}); using web chat fallback until {}",
+            deadline.label,
+        );
+
+        loop {
+            if deadline.is_reached() {
+                return ResolveFallback::ResumeOfficial { cutoff: None };
+            }
+
+            let (video_id, channel_id) = match &self.target {
+                YouTubeTarget::Video { id, .. } => (id.clone(), None),
+                YouTubeTarget::OwnBroadcast {
+                    channel_id: Some(cid),
+                    ..
+                } => match web_chat::discover_live_video_id(http, web_chat::YOUTUBE, cid).await {
+                    Ok(Some(vid)) => (vid, Some(cid.clone())),
+                    Ok(None) => {
+                        activity.set(Activity::Idle(format!(
+                            "YouTube quota used up; waiting for a public broadcast via web chat until {}",
+                            deadline.label
+                        )));
+                        if quota::sleep_or_deadline(POLL_IDLE, deadline.at).await {
+                            return ResolveFallback::ResumeOfficial { cutoff: None };
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!("checking YouTube live page during quota fallback: {e:#}");
+                        activity.set(Activity::Degraded(format!(
+                            "YouTube quota used up; couldn't check live page, retrying (resets at {})",
+                            deadline.label
+                        )));
+                        if quota::sleep_or_deadline(POLL_IDLE, deadline.at).await {
+                            return ResolveFallback::ResumeOfficial { cutoff: None };
+                        }
+                        continue;
+                    }
+                },
+                YouTubeTarget::OwnBroadcast {
+                    channel_id: None, ..
+                } => {
+                    quota::wait_until_deadline(
+                        &deadline,
+                        format!(
+                            "YouTube quota used up for today; resuming at {}",
+                            deadline.label
+                        ),
+                        detail,
+                        activity,
+                    )
+                    .await;
+                    return ResolveFallback::ResumeOfficial { cutoff: None };
+                }
+            };
+
+            let mut emojis = self.broadcast_emojis(channel_id.as_deref(), None);
+            let (seventv, _seventv_task) = self.spawn_seventv(channel_id.clone());
+
+            match web_chat::run_fallback(
+                http,
+                &video_id,
+                Some(&deadline),
+                None,
+                &mut emojis,
+                &seventv,
+                tx,
+                activity,
+            )
+            .await
+            {
+                web_chat::FallbackEnd::ResetReached { last_message_at } => {
+                    info!(
+                        video_id,
+                        "YouTube daily quota reset reached; returning to official API"
+                    );
+                    return ResolveFallback::ResumeOfficial {
+                        cutoff: last_message_at.map(|ts| (video_id, ts)),
+                    };
+                }
+                web_chat::FallbackEnd::ReceiverGone => return ResolveFallback::Finished,
+                web_chat::FallbackEnd::BroadcastEnded => {
+                    if is_own_broadcast {
+                        activity.set(Activity::Idle(format!(
+                            "broadcast ended; waiting for a public broadcast via web chat until {}",
+                            deadline.label
+                        )));
+                        if quota::sleep_or_deadline(SETTLE_AFTER_END, deadline.at).await {
+                            return ResolveFallback::ResumeOfficial { cutoff: None };
+                        }
+                        continue;
+                    }
+                    info!("stream offline during web chat fallback, done");
+                    return ResolveFallback::Finished;
+                }
+                web_chat::FallbackEnd::Unavailable => {
+                    quota::wait_until_deadline(
+                        &deadline,
+                        format!(
+                            "YouTube quota used up; web chat fallback unavailable (members-only or chat off); resuming at {}",
+                            deadline.label
+                        ),
+                        detail,
+                        activity,
+                    )
+                    .await;
+                    return ResolveFallback::ResumeOfficial { cutoff: None };
+                }
             }
         }
     }
@@ -546,6 +778,13 @@ async fn connect() -> anyhow::Result<V3DataLiveChatMessageServiceClient<Channel>
 /// `stall_after`: see `STALL_TIMEOUT` (a parameter so tests can be quick).
 // `Status` is large (176 bytes), which clippy flags; boxing it isn't
 // worth it on this cold path.
+enum ResolveFallback {
+    ResumeOfficial {
+        cutoff: Option<(String, jiff::Timestamp)>,
+    },
+    Finished,
+}
+
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
 async fn consume_stream(
     client: &mut V3DataLiveChatMessageServiceClient<Channel>,
@@ -557,6 +796,8 @@ async fn consume_stream(
     tx: &mpsc::Sender<ChatEvent>,
     activity: &Reporter,
     stall_after: Duration,
+    resume_cutoff: Option<jiff::Timestamp>,
+    last_message_at: &mut Option<jiff::Timestamp>,
 ) -> Result<(usize, StreamEnd), Status> {
     use tokio::time::timeout;
 
@@ -598,6 +839,15 @@ async fn consume_stream(
                 .collect()
         };
         for event in events {
+            if let ChatEvent::Message(msg) = &event {
+                if resume_cutoff.is_some_and(|c| msg.timestamp <= c) {
+                    continue;
+                }
+                *last_message_at = Some(match *last_message_at {
+                    Some(prev) => prev.max(msg.timestamp),
+                    None => msg.timestamp,
+                });
+            }
             count += 1;
             if tx.send(event).await.is_err() {
                 return Ok((count, StreamEnd::ReceiverGone));
@@ -678,6 +928,7 @@ mod tests {
             .unwrap(),
             emoji_cache: Some(folder.clone()),
             learn_emojis: false,
+            web_chat_fallback: true,
             seventv: false,
             on_seventv: None,
         };
@@ -726,6 +977,7 @@ mod tests {
             Reporter::detached(),
         );
         let seventv = RwLock::new(SevenTvEmotes::default());
+        let mut last_message_at = None;
         let consume = consume_stream(
             &mut client,
             Request::new(LiveChatMessageListRequest::default()),
@@ -736,6 +988,8 @@ mod tests {
             &tx,
             &activity,
             Duration::from_millis(300),
+            None,
+            &mut last_message_at,
         );
         tokio::time::timeout(Duration::from_secs(5), consume)
             .await

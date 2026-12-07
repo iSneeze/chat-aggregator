@@ -38,6 +38,10 @@ api = false
 # Channel emoji are learned from YouTube's web chat as they're used (kept
 # in youtube-emojis/ next to this file); false switches that off:
 learn_emojis = true
+# If your daily YouTube API quota runs out, keep reading chat from YouTube's
+# web chat (InnerTube, no login) until the quota resets at midnight Pacific
+# time. Unofficial; cannot read members-only streams. false switches it off:
+web_chat_fallback = true
 # All of a channel's emoji at once, exported with
 # scripts/yt-emoji-export.user.js (optional):
 # emojis = "/path/to/youtube-emojis.json"

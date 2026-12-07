@@ -14,6 +14,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     // usage: listen_youtube <video_id>                      (API key)
+    //        listen_youtube --web-chat <video_id>           (InnerTube fallback, no login/quota)
     //        listen_youtube --login                         (OAuth: log in once in the browser;
     //                                                        prints the channel id)
     //        listen_youtube --own <channel_id>              (OAuth, your own broadcast)
@@ -24,6 +25,21 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
     let arg = |i: usize| args.get(i).map(String::as_str);
+    if let (Some("--web-chat"), Some(video_id), None) = (arg(1), arg(2), arg(3)) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChatEvent>(256);
+        let task = tokio::spawn(chat_youtube::web_chat::read_live_chat(
+            chat_youtube::rest_client(),
+            video_id.to_string(),
+            tx,
+            Reporter::detached(),
+        ));
+        while let Some(event) = rx.recv().await {
+            print_event(event);
+        }
+        task.await.context("web chat task panicked")?;
+        println!("web chat ended cleanly");
+        return Ok(());
+    }
     let target = match (arg(1), arg(2), arg(3)) {
         (Some("--login"), None, None) => return login(&app_from_env()?).await,
         (Some("--logout"), Some(channel), None) => {
@@ -33,6 +49,7 @@ async fn main() -> anyhow::Result<()> {
         }
         (Some("--own"), Some(channel), None) => YouTubeTarget::OwnBroadcast {
             login: stored_login(channel).await?,
+            channel_id: Some(channel.to_string()),
         },
         (Some("--member"), Some(channel), Some(video_id)) => YouTubeTarget::Video {
             id: video_id.to_string(),
@@ -43,8 +60,8 @@ async fn main() -> anyhow::Result<()> {
             auth: Auth::ApiKey(env("YOUTUBE_API_KEY")),
         },
         _ => anyhow::bail!(
-            "usage: listen_youtube <video_id> | --login | --own <channel_id> \
-             | --member <channel_id> <video_id> | --logout <channel_id>"
+            "usage: listen_youtube <video_id> | --web-chat <video_id> | --login \
+             | --own <channel_id> | --member <channel_id> <video_id> | --logout <channel_id>"
         ),
     };
 
@@ -65,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
             // A quick look at a chat: learned emoji aren't kept.
             emoji_cache: None,
             learn_emojis: true,
+            web_chat_fallback: true,
             seventv: true,
             on_seventv: None,
         }

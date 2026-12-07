@@ -223,14 +223,19 @@ pub struct YouTubeSettings {
     /// (docs/youtube-emoji.md). On by default: it's what makes channel
     /// emoji show up without the export.
     pub learn_emojis: bool,
+    /// Fall back to YouTube's unofficial web chat (InnerTube, no login) when
+    /// the official Data API daily quota runs out, and return to the official
+    /// API automatically after midnight Pacific time. On by default (opt-out)
+    /// while Google's ~10 s reconnect bug burns quota during long streams.
+    pub web_chat_fallback: bool,
     /// The connected channels, in the order they were connected. The app
     /// adds one at each new login and removes it at "Log out".
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<YouTubeChannel>,
 }
 
-// Written by hand for `learn_emojis`: a derived `Default` would make it
-// `false`, since that's `bool`'s default.
+// Written by hand for `learn_emojis` and `web_chat_fallback`: a derived
+// `Default` would make them `false`, since that's `bool`'s default.
 impl Default for YouTubeSettings {
     fn default() -> Self {
         Self {
@@ -239,6 +244,7 @@ impl Default for YouTubeSettings {
             api_key: None,
             emojis: None,
             learn_emojis: true,
+            web_chat_fallback: true,
             accounts: Vec::new(),
         }
     }
@@ -291,6 +297,7 @@ impl fmt::Debug for YouTubeSettings {
             .field("api_key", &hidden(&self.api_key))
             .field("emojis", &self.emojis)
             .field("learn_emojis", &self.learn_emojis)
+            .field("web_chat_fallback", &self.web_chat_fallback)
             .field("accounts", &self.accounts)
             .finish()
     }
@@ -398,5 +405,15 @@ mod tests {
             !printed.contains("GOCSPX-secret") && !printed.contains("AIza-key"),
             "{printed}"
         );
+    }
+
+    #[test]
+    fn web_chat_fallback_is_opt_out() {
+        let omitted: YouTubeSettings = toml::from_str("").unwrap();
+        assert!(omitted.web_chat_fallback);
+        assert!(omitted.learn_emojis);
+
+        let disabled: YouTubeSettings = toml::from_str("web_chat_fallback = false\n").unwrap();
+        assert!(!disabled.web_chat_fallback);
     }
 }

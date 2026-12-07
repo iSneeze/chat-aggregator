@@ -114,25 +114,76 @@ pub(crate) fn wait_duration(now: Timestamp) -> Duration {
 /// clock ensures we resume on time after laptop sleep.
 const SLEEP_CHUNK: Duration = Duration::from_secs(5 * 60);
 
+/// When the daily quota is expected to reset, computed once when exhaustion is
+/// detected so fallback loops and wait loops share the same wall-clock target.
+#[derive(Debug, Clone)]
+pub(crate) struct ResetDeadline {
+    pub at: Timestamp,
+    pub wait: Duration,
+    /// Local wall-clock `HH:MM` for status text and logs.
+    pub label: String,
+}
+
+impl ResetDeadline {
+    pub(crate) fn from_now() -> Self {
+        let now = Timestamp::now();
+        let wait = wait_duration(now);
+        let at = now + wait;
+        // The user's own clock time; `wait` is at most a day, far from overflow.
+        let label = at
+            .to_zoned(TimeZone::system())
+            .strftime("%H:%M")
+            .to_string();
+        Self { at, wait, label }
+    }
+
+    pub(crate) fn is_reached(&self) -> bool {
+        Timestamp::now() >= self.at
+    }
+}
+
 /// Reports and logs a clear message, then sleeps until the quota should be
 /// back.
 pub(crate) async fn wait_for_reset(detail: &str, activity: &Reporter) {
-    let now = Timestamp::now();
-    let wait = wait_duration(now);
-    let resume_at = now + wait;
-    // The user's own clock time; `wait` is at most a day, far from overflow.
-    let resume = resume_at.to_zoned(TimeZone::system());
-    let resume = resume.strftime("%H:%M");
-    activity.set(Activity::Blocked(format!(
-        "YouTube quota used up for today; resuming at {resume}"
-    )));
-    tracing::warn!(
-        "YouTube API quota used up for today ({detail}); resuming at {resume} (in {}h {:02}m). \
-         The quota resets at midnight Pacific time.",
-        wait.as_secs() / 3600,
-        wait.as_secs() % 3600 / 60,
+    let deadline = ResetDeadline::from_now();
+    let message = format!(
+        "YouTube quota used up for today; resuming at {}",
+        deadline.label
     );
-    sleep_until_wall_clock(resume_at).await;
+    wait_until_deadline(&deadline, message, detail, activity).await;
+}
+
+/// Reports `activity_message` as [`Activity::Blocked`], logs the quota wait,
+/// and sleeps until `deadline.at` (using wall-clock chunks to handle suspend).
+pub(crate) async fn wait_until_deadline(
+    deadline: &ResetDeadline,
+    activity_message: String,
+    detail: &str,
+    activity: &Reporter,
+) {
+    activity.set(Activity::Blocked(activity_message));
+    tracing::warn!(
+        "YouTube API quota used up for today ({detail}); resuming at {} (in {}h {:02}m). \
+         The quota resets at midnight Pacific time.",
+        deadline.label,
+        deadline.wait.as_secs() / 3600,
+        deadline.wait.as_secs() % 3600 / 60,
+    );
+    sleep_until_wall_clock(deadline.at).await;
+}
+
+/// Sleeps for `duration` or until wall-clock `deadline`, whichever comes first.
+/// Returns `true` if `deadline` has been reached.
+pub(crate) async fn sleep_or_deadline(duration: Duration, deadline: Timestamp) -> bool {
+    let remaining = deadline.duration_since(Timestamp::now());
+    let Ok(remaining) = Duration::try_from(remaining) else {
+        return true;
+    };
+    if remaining.is_zero() {
+        return true;
+    }
+    tokio::time::sleep(duration.min(remaining).min(SLEEP_CHUNK)).await;
+    Timestamp::now() >= deadline
 }
 
 /// Sleeps until wall-clock `target`, waking at most every [`SLEEP_CHUNK`] to

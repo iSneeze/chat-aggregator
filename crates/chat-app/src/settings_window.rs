@@ -97,6 +97,7 @@ struct Draft {
     api: bool,
     api_key: String,
     learn_emojis: bool,
+    web_chat_fallback: bool,
     seventv: bool,
     seventv_everywhere: bool,
     /// What the overlay leaves out, sorted (so the file doesn't change
@@ -121,6 +122,7 @@ impl Draft {
             api: server.api,
             api_key: settings.youtube.api_key.clone().unwrap_or_default(),
             learn_emojis: settings.youtube.learn_emojis,
+            web_chat_fallback: settings.youtube.web_chat_fallback,
             seventv: settings.emotes.seventv,
             seventv_everywhere: settings.emotes.seventv_everywhere,
             hide: settings.profile.overlay.hide.clone(),
@@ -177,6 +179,7 @@ impl Draft {
         settings.profile.overlay.hide = self.hide;
         settings.youtube.api_key = Some(self.api_key).filter(|key| !key.is_empty());
         settings.youtube.learn_emojis = self.learn_emojis;
+        settings.youtube.web_chat_fallback = self.web_chat_fallback;
         settings.emotes.seventv = self.seventv;
         settings.emotes.seventv_everywhere = self.seventv_everywhere;
     }
@@ -378,6 +381,10 @@ impl SettingsWindow {
         self.apply_now(|draft| draft.learn_emojis = on, cx);
     }
 
+    fn set_web_chat_fallback(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.apply_now(|draft| draft.web_chat_fallback = on, cx);
+    }
+
     fn set_seventv(&mut self, on: bool, cx: &mut Context<Self>) {
         self.apply_now(|draft| draft.seventv = on, cx);
     }
@@ -518,6 +525,20 @@ impl SettingsWindow {
                 move |on, cx| {
                     if let Some(view) = write.upgrade() {
                         view.update(cx, |this, cx| this.set_learn_emojis(on, cx));
+                    }
+                },
+            )
+        };
+        let web_chat_fallback = {
+            let (read, write) = (view.clone(), view.clone());
+            SettingField::switch(
+                move |cx| {
+                    read.upgrade()
+                        .is_some_and(|view| view.read(cx).draft.web_chat_fallback)
+                },
+                move |on, cx| {
+                    if let Some(view) = write.upgrade() {
+                        view.update(cx, |this, cx| this.set_web_chat_fallback(on, cx));
                     }
                 },
             )
@@ -778,6 +799,16 @@ impl SettingsWindow {
                              read from YouTube's own chat page (no login). Remembered \
                              per channel in the settings folder.",
                         ),
+                    SettingItem::new(
+                        "YouTube web chat fallback",
+                        web_chat_fallback.default_value(true),
+                    )
+                    .description(
+                        "If your daily YouTube API quota runs out, keeps reading chat \
+                         from YouTube's web chat (InnerTube, no login) until the quota \
+                         resets at midnight Pacific time. Unofficial; cannot read \
+                         members-only streams.",
+                    ),
                     SettingItem::new("7TV emotes", seventv.default_value(false)).description(
                         "Shows 7TV global and channel emotes on Twitch and YouTube \
                          (fetched from 7tv.app, no login).",

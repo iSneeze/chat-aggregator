@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::emoji::EmojiMap;
 use crate::pb;
 use chat_7tv::EmoteMap as SevenTvEmotes;
-use chat_core::{Author, BoundedIdSet, ChatEvent, ChatMessage, ChatPlatform, MessageKind};
+use chat_core::{
+    Author, BoundedIdSet, ChatEvent, ChatMessage, ChatPlatform, EmoteRef, MessageKind,
+};
 use pb::live_chat_message_snippet::DisplayedContent;
 use pb::live_chat_message_snippet::type_wrapper::Type;
 
@@ -136,21 +138,7 @@ pub fn convert(
         Some(DisplayedContent::TextMessageDetails(_)) | None => (MessageKind::Text, display),
     };
 
-    let mut found = emojis.find(&text);
-    let mut emote_only = found.emote_only;
-    if !seventv.is_empty() {
-        let existing: HashSet<&str> = found.emotes.iter().map(|e| e.code.as_str()).collect();
-        let scan = seventv.scan(&text, &found.ranges, &existing);
-        if !scan.ranges.is_empty() {
-            found.emotes.extend(scan.emotes);
-            found.ranges.extend(scan.ranges);
-            emote_only = chat_7tv::is_emote_only(&text, &found.ranges);
-        }
-    }
-    let kind = match kind {
-        MessageKind::Text if emote_only => MessageKind::EmoteOnly,
-        other => other,
-    };
+    let (kind, emotes) = apply_emotes(&text, kind, emojis, seventv);
 
     let author_id = author
         .channel_id
@@ -190,13 +178,40 @@ pub fn convert(
             avatar_url: author.profile_image_url,
         },
         text,
-        emotes: found.emotes,
+        emotes,
         timestamp: snippet
             .published_at
             .and_then(|t| t.parse::<jiff::Timestamp>().ok())
             .unwrap_or_else(jiff::Timestamp::now),
         kind,
     }))
+}
+
+/// Scans `text` for custom YouTube emoji and 7TV emotes, upgrading
+/// [`MessageKind::Text`] to [`MessageKind::EmoteOnly`] when emotes cover all
+/// non-whitespace text. Shared between the official API and web-chat fallback.
+pub(crate) fn apply_emotes(
+    text: &str,
+    kind: MessageKind,
+    emojis: &EmojiMap,
+    seventv: &SevenTvEmotes,
+) -> (MessageKind, Vec<EmoteRef>) {
+    let mut found = emojis.find(text);
+    let mut emote_only = found.emote_only;
+    if !seventv.is_empty() {
+        let existing: HashSet<&str> = found.emotes.iter().map(|e| e.code.as_str()).collect();
+        let scan = seventv.scan(text, &found.ranges, &existing);
+        if !scan.ranges.is_empty() {
+            found.emotes.extend(scan.emotes);
+            found.ranges.extend(scan.ranges);
+            emote_only = chat_7tv::is_emote_only(text, &found.ranges);
+        }
+    }
+    let kind = match kind {
+        MessageKind::Text if emote_only => MessageKind::EmoteOnly,
+        other => other,
+    };
+    (kind, found.emotes)
 }
 
 /// A Super Chat's or Sticker's amount from YouTube's millionths

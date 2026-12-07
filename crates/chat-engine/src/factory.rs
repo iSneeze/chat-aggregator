@@ -310,6 +310,9 @@ impl SourceFactory for Production {
                 let target = match video_id {
                     None => YouTubeTarget::OwnBroadcast {
                         login: self.login(account.as_deref()).await?,
+                        channel_id: settings
+                            .account_for(account.as_deref())
+                            .map(|a| a.channel_id.clone()),
                     },
                     Some(id) => {
                         // A public video works with just an API key; without
@@ -330,6 +333,7 @@ impl SourceFactory for Production {
                     emojis,
                     emoji_cache: self.emoji_cache.clone(),
                     learn_emojis: settings.learn_emojis,
+                    web_chat_fallback: settings.web_chat_fallback,
                     seventv,
                     on_seventv: seventv.then(|| self.emote_registry.youtube_sink(label)),
                 })

@@ -217,6 +217,36 @@ impl BroadcastEmojis {
         &self.member_badges
     }
 
+    /// Stops the background web-chat learner if running (for instance when
+    /// fallback mode takes over polling the same chat directly).
+    pub(crate) fn stop_reader(&mut self) {
+        self.reader = None;
+    }
+
+    /// Applies one batch of learned emoji and member badges to the live maps
+    /// and caches, flushing to disk if `SAVE_EVERY` has elapsed.
+    pub(crate) fn ingest_learned(&mut self, batch: crate::web_chat::LearnedBatch) {
+        for (code, url) in batch.emojis {
+            if let Some(cache) = &mut self.cache {
+                self.unsaved_emojis |= cache.learn(code.clone(), url.clone());
+            }
+            self.map.insert(code, url);
+        }
+        for (author_id, url) in batch.member_badges {
+            if let Some(badge_cache) = &mut self.badge_cache {
+                self.unsaved_badges |= badge_cache.learn(author_id.clone(), url.clone());
+            }
+            if self.member_badges.contains_key(&author_id)
+                || self.member_badges.len() < MAX_CACHED_MEMBER_BADGES
+            {
+                self.member_badges.insert(author_id, url);
+            }
+        }
+        if (self.unsaved_emojis || self.unsaved_badges) && self.last_save.elapsed() >= SAVE_EVERY {
+            self.save();
+        }
+    }
+
     /// Takes in what the reader learned since the last call, without
     /// waiting for it, and saves the caches if that's due. Called before each
     /// batch of messages is converted: that's when emoji and badges are needed.
@@ -224,26 +254,12 @@ impl BroadcastEmojis {
         let Some(reader) = &mut self.reader else {
             return;
         };
+        let mut batches = Vec::new();
         while let Some(batch) = reader.try_recv() {
-            for (code, url) in batch.emojis {
-                if let Some(cache) = &mut self.cache {
-                    self.unsaved_emojis |= cache.learn(code.clone(), url.clone());
-                }
-                self.map.insert(code, url);
-            }
-            for (author_id, url) in batch.member_badges {
-                if let Some(badge_cache) = &mut self.badge_cache {
-                    self.unsaved_badges |= badge_cache.learn(author_id.clone(), url.clone());
-                }
-                if self.member_badges.contains_key(&author_id)
-                    || self.member_badges.len() < MAX_CACHED_MEMBER_BADGES
-                {
-                    self.member_badges.insert(author_id, url);
-                }
-            }
+            batches.push(batch);
         }
-        if (self.unsaved_emojis || self.unsaved_badges) && self.last_save.elapsed() >= SAVE_EVERY {
-            self.save();
+        for batch in batches {
+            self.ingest_learned(batch);
         }
     }
 
